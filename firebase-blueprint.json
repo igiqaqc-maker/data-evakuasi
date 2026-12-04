@@ -1,0 +1,173 @@
+{
+  "entities": {
+    "UserAccessRequest": {
+      "title": "UserAccessRequest",
+      "description": "Permintaan akses masuk aplikasi berdasarkan alamat email Google terverifikasi yang memerlukan persetujuan pemilik (igiqaqc@gmail.com).",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID Firebase Auth pengguna (sama dengan ID dokumen)."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 255,
+          "description": "Alamat email Google terverifikasi milik pemohon."
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Nama tampilan akun pengguna."
+        },
+        "requestNote": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Catatan singkat opsional dari pengguna saat mengajukan akses."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["PENDING", "APPROVED", "REJECTED"],
+          "description": "Status persetujuan akses pengguna."
+        },
+        "reviewNote": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Catatan opsional dari pemilik aplikasi saat menyetujui atau menolak."
+        },
+        "reviewedBy": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 255,
+          "description": "Email pemilik aplikasi (igiqaqc@gmail.com) yang memproses persetujuan."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp saat permohonan akses dibuat."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp saat permohonan akses terakhir diperbarui."
+        }
+      },
+      "required": [
+        "uid",
+        "email",
+        "displayName",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SheetWriteRequest": {
+      "title": "SheetWriteRequest",
+      "description": "Permintaan penulisan ulang Google Sheets Master Karyawan dari pengguna non-owner yang menunggu persetujuan pemilik aplikasi.",
+      "type": "object",
+      "properties": {
+        "rows": {
+          "type": "array",
+          "description": "Daftar baris asli file upload berupa array objek { cells: string[] } kompatibel native Firestore."
+        },
+        "fileName": {
+          "type": "string",
+          "maxLength": 255,
+          "description": "Nama file asli yang diunggah."
+        },
+        "detectedFormat": {
+          "type": "string",
+          "enum": ["csv", "xls", "xlsx"],
+          "description": "Format file terdeteksi."
+        },
+        "rowCount": {
+          "type": "number",
+          "description": "Total baris data asli."
+        },
+        "columnCount": {
+          "type": "number",
+          "description": "Total kolom maksimum pada file."
+        },
+        "spreadsheetId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "ID Google Spreadsheet target Master Karyawan."
+        },
+        "uploaderEmail": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 255,
+          "description": "Email Google terverifikasi milik pengunggah."
+        },
+        "uploaderUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID Firebase Auth milik pengunggah."
+        },
+        "uploaderName": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Nama tampilan akun pengunggah."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["PENDING", "ACCEPTED", "REJECTED"],
+          "description": "Status alur persetujuan unggahan."
+        },
+        "reviewNote": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Catatan opsional dari pemilik aplikasi saat menyetujui atau menolak."
+        },
+        "reviewedBy": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 255,
+          "description": "Email pemilik aplikasi yang memproses permintaan."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp saat permintaan dibuat."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp saat permintaan terakhir diperbarui."
+        }
+      },
+      "required": [
+        "rows",
+        "fileName",
+        "detectedFormat",
+        "rowCount",
+        "columnCount",
+        "spreadsheetId",
+        "uploaderEmail",
+        "uploaderUid",
+        "uploaderName",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/user_access_requests/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserAccessRequest"
+      },
+      "description": "Daftar permohonan & status persetujuan akses login pengguna berdasarkan email."
+    },
+    "/sheet_write_requests/{requestId}": {
+      "schema": {
+        "$ref": "#/entities/SheetWriteRequest"
+      },
+      "description": "Antrean persetujuan unggahan CSV/XLS/XLSX ke Google Sheets Master Karyawan."
+    }
+  }
+}

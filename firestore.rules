@@ -1,0 +1,238 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 1: Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null
+        && request.auth.token.email is string
+        && request.auth.token.email.size() >= 3;
+    }
+
+    function isOwner() {
+      return request.auth != null
+        && request.auth.token.email_verified == true
+        && request.auth.token.email == 'igiqaqc@gmail.com';
+    }
+
+    function isApprovedMember() {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/user_access_requests/$(request.auth.uid))
+        && get(/databases/$(database)/documents/user_access_requests/$(request.auth.uid)).data.status == 'APPROVED';
+    }
+
+    function isValidUserAccessRequest(data) {
+      return data.keys().hasAll([
+          'uid',
+          'email',
+          'displayName',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'email',
+          'displayName',
+          'requestNote',
+          'status',
+          'reviewNote',
+          'reviewedBy',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.uid is string
+        && data.uid.size() >= 1
+        && data.uid.size() <= 128
+        && data.uid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.email is string
+        && data.email.size() >= 3
+        && data.email.size() <= 255
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 120
+        && (!('requestNote' in data) || (data.requestNote is string && data.requestNote.size() <= 300))
+        && data.status is string
+        && data.status in ['PENDING', 'APPROVED', 'REJECTED']
+        && (!('reviewNote' in data) || (data.reviewNote is string && data.reviewNote.size() <= 500))
+        && (!('reviewedBy' in data) || (data.reviewedBy is string && data.reviewedBy.size() >= 3 && data.reviewedBy.size() <= 255))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSheetWriteRequest(data) {
+      return data.keys().hasAll([
+          'rows',
+          'fileName',
+          'detectedFormat',
+          'rowCount',
+          'columnCount',
+          'spreadsheetId',
+          'uploaderEmail',
+          'uploaderUid',
+          'uploaderName',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'rows',
+          'fileName',
+          'detectedFormat',
+          'rowCount',
+          'columnCount',
+          'spreadsheetId',
+          'uploaderEmail',
+          'uploaderUid',
+          'uploaderName',
+          'status',
+          'reviewNote',
+          'reviewedBy',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.rows is list
+        && data.rows.size() >= 1
+        && data.rows.size() <= 5000
+        && data.rows[0] is map
+        && data.rows[0].keys().hasOnly(['cells'])
+        && data.rows[0].cells is list
+        && data.rows[0].cells.size() >= 1
+        && data.rows[0].cells.size() <= 50
+        && data.fileName is string
+        && data.fileName.size() >= 1
+        && data.fileName.size() <= 255
+        && data.detectedFormat is string
+        && data.detectedFormat in ['csv', 'xls', 'xlsx']
+        && data.rowCount is int
+        && data.rowCount >= 1
+        && data.rowCount <= 5000
+        && data.columnCount is int
+        && data.columnCount >= 1
+        && data.columnCount <= 50
+        && data.spreadsheetId is string
+        && data.spreadsheetId.size() >= 1
+        && data.spreadsheetId.size() <= 128
+        && data.spreadsheetId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.uploaderEmail is string
+        && data.uploaderEmail.size() >= 3
+        && data.uploaderEmail.size() <= 255
+        && data.uploaderUid is string
+        && data.uploaderUid.size() >= 1
+        && data.uploaderUid.size() <= 128
+        && data.uploaderUid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.uploaderName is string
+        && data.uploaderName.size() >= 1
+        && data.uploaderName.size() <= 120
+        && data.status is string
+        && data.status in ['PENDING', 'ACCEPTED', 'REJECTED']
+        && (!('reviewNote' in data) || (data.reviewNote is string && data.reviewNote.size() <= 500))
+        && (!('reviewedBy' in data) || (data.reviewedBy is string && data.reviewedBy.size() >= 3 && data.reviewedBy.size() <= 255))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /user_access_requests/{userId} {
+      allow get: if isSignedIn()
+        && isValidId(userId)
+        && (isOwner() || userId == request.auth.uid);
+
+      allow list: if isSignedIn()
+        && (isOwner() || existing().uid == request.auth.uid);
+
+      allow create: if isSignedIn()
+        && isValidId(userId)
+        && userId == request.auth.uid
+        && isValidUserAccessRequest(incoming())
+        && incoming().uid == request.auth.uid
+        && incoming().email == request.auth.token.email
+        && incoming().status == 'PENDING'
+        && !('reviewedBy' in incoming())
+        && !('reviewNote' in incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isSignedIn()
+        && isValidId(userId)
+        && isValidUserAccessRequest(incoming())
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action 1: Owner approves or rejects access request (including override from any status)
+          (
+            isOwner()
+            && incoming().status in ['APPROVED', 'REJECTED']
+            && incoming().reviewedBy == request.auth.token.email
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewedBy', 'reviewNote', 'updatedAt'])
+          )
+          ||
+          // Action 2: Rejected user re-submits access request back to PENDING
+          (
+            userId == request.auth.uid
+            && existing().status == 'REJECTED'
+            && incoming().status == 'PENDING'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'requestNote', 'displayName', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isSignedIn()
+        && isValidId(userId)
+        && isOwner();
+    }
+
+    match /sheet_write_requests/{requestId} {
+      allow get: if isSignedIn()
+        && isValidId(requestId)
+        && (isOwner() || existing().uploaderUid == request.auth.uid);
+
+      allow list: if isSignedIn()
+        && (isOwner() || existing().uploaderUid == request.auth.uid);
+
+      allow create: if isSignedIn()
+        && isValidId(requestId)
+        && isValidSheetWriteRequest(incoming())
+        && incoming().uploaderUid == request.auth.uid
+        && incoming().uploaderEmail == request.auth.token.email
+        && incoming().status == 'PENDING'
+        && !('reviewedBy' in incoming())
+        && !('reviewNote' in incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (isOwner() || isApprovedMember());
+
+      allow update: if isSignedIn()
+        && isValidId(requestId)
+        && isValidSheetWriteRequest(incoming())
+        && isOwner()
+        && existing().status == 'PENDING'
+        && incoming().status in ['ACCEPTED', 'REJECTED']
+        && incoming().reviewedBy == request.auth.token.email
+        && incoming().uploaderUid == existing().uploaderUid
+        && incoming().uploaderEmail == existing().uploaderEmail
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewedBy', 'reviewNote', 'updatedAt']);
+
+      allow delete: if isSignedIn()
+        && isValidId(requestId)
+        && isOwner();
+    }
+  }
+}

@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <rect width="512" height="512" rx="96" fill="#DC2626"/>
+  <rect x="44" y="44" width="424" height="424" rx="68" stroke="#FFFFFF" stroke-width="14" stroke-opacity="0.25"/>
+  <!-- Four inward assembly arrows -->
+  <path d="M116 116 L186 186 M186 186 L186 138 M186 186 L138 186" stroke="#FFFFFF" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M396 116 L326 186 M326 186 L374 186 M326 186 L326 138" stroke="#FFFFFF" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M116 396 L186 326 M186 326 L138 326 M186 326 L186 374" stroke="#FFFFFF" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M396 396 L326 326 M326 326 L326 374 M326 326 L374 326" stroke="#FFFFFF" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Center assembly point beacon -->
+  <circle cx="256" cy="256" r="56" fill="#FFFFFF"/>
+  <circle cx="256" cy="256" r="22" fill="#DC2626"/>
+</svg>

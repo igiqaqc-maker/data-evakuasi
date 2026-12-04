@@ -1,0 +1,6 @@
+{
+  "name": "Data Evakuasi",
+  "description": "Pusat Komando Evakuasi Lapangan PWA offline-first dengan sinkronisasi Google Sheets, Firebase Auth & Firestore approval, peta Leaflet interaktif, dan laporan eksekutif.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
