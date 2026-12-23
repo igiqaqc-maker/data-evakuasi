@@ -135,6 +135,15 @@ export async function googleSignIn(options?: {
       user: result.user,
       accessToken: cachedAccessToken,
     };
+  } catch (err: unknown) {
+    const code = (err as {code?: string})?.code ?? '';
+    if (code === 'auth/unauthorized-domain') {
+      const host = typeof window !== 'undefined' ? window.location.hostname : 'domain-ini';
+      throw new Error(
+        `Domain "${host}" belum didaftarkan di Firebase Authorized domains. Tambahkan "${host}" di Firebase Console → Authentication → Settings → Authorized domains.`,
+      );
+    }
+    throw err;
   } finally {
     isSigningIn = false;
   }

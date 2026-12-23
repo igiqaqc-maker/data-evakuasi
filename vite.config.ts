@@ -6,10 +6,38 @@ import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
 export default defineConfig(() => {
+  const APP_BUILD_ID = String(Date.now());
+
   return {
+    define: {
+      __APP_BUILD_ID__: JSON.stringify(APP_BUILD_ID),
+    },
     plugins: [
       react(),
       tailwindcss(),
+      // Emits /version.json on every build and serves it in dev with no-store headers
+      // so installed PWAs automatically detect new deployments and refresh immediately.
+      {
+        name: 'pwa-build-version-manifest',
+        configureServer(server) {
+          server.middlewares.use('/version.json', (_req, res) => {
+            res.setHeader('Content-Type', 'application/json; charset=utf-8');
+            res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+            res.end(JSON.stringify({buildId: APP_BUILD_ID}));
+          });
+        },
+        closeBundle(error?: Error): void {
+          if (error) return;
+          const distDir = path.resolve(__dirname, 'dist');
+          if (fs.existsSync(distDir)) {
+            fs.writeFileSync(
+              path.join(distDir, 'version.json'),
+              JSON.stringify({buildId: APP_BUILD_ID}),
+              'utf-8',
+            );
+          }
+        },
+      },
       VitePWA({
         registerType: 'autoUpdate',
         includeAssets: [
@@ -24,8 +52,8 @@ export default defineConfig(() => {
           name: 'Data Evakuasi — Pusat Komando Lapangan',
           short_name: 'Evakuasi',
           description:
-            'Pusat Komando Evakuasi Lapangan PWA offline-first dengan peta titik kumpul interaktif, sinkronisasi Google Sheets, dan check-in offline.',
-          theme_color: '#FFFFFF',
+            'Pusat Komando Evakuasi Lapangan PWA offline-first dengan peta titik kumpul interaktif, sinkronisasi Google Sheets, interkom suara, dan check-in offline.',
+          theme_color: '#0B1F4D',
           background_color: '#F8FAFC',
           display: 'standalone',
           start_url: '/',
@@ -56,8 +84,13 @@ export default defineConfig(() => {
           clientsClaim: true,
           skipWaiting: true,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
+          globIgnores: ['**/version.json'],
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           runtimeCaching: [
+            {
+              urlPattern: /\/version\.json(\?.*)?$/i,
+              handler: 'NetworkOnly',
+            },
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
               handler: 'CacheFirst',

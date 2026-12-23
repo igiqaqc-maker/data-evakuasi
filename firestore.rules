@@ -234,5 +234,210 @@ service cloud.firestore {
         && isValidId(requestId)
         && isOwner();
     }
+
+    function isAuthorizedUser() {
+      return isOwner() || isApprovedMember();
+    }
+
+    function isValidIntercomChannel(data) {
+      return data.keys().hasAll([
+          'id',
+          'code',
+          'name',
+          'description',
+          'isDefault',
+          'createdByEmail',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'code',
+          'name',
+          'description',
+          'isDefault',
+          'createdByEmail',
+          'activeSpeakerUid',
+          'activeSpeakerName',
+          'activeSpeakerEmail',
+          'speakingStartedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.id is string
+        && data.id.size() >= 1
+        && data.id.size() <= 128
+        && data.id.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.code is string
+        && data.code.size() >= 1
+        && data.code.size() <= 20
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 80
+        && data.description is string
+        && data.description.size() <= 240
+        && data.isDefault is bool
+        && data.createdByEmail is string
+        && data.createdByEmail.size() >= 3
+        && data.createdByEmail.size() <= 255
+        && (!('activeSpeakerUid' in data) || data.activeSpeakerUid == null || (data.activeSpeakerUid is string && data.activeSpeakerUid.size() <= 128))
+        && (!('activeSpeakerName' in data) || data.activeSpeakerName == null || (data.activeSpeakerName is string && data.activeSpeakerName.size() <= 120))
+        && (!('activeSpeakerEmail' in data) || data.activeSpeakerEmail == null || (data.activeSpeakerEmail is string && data.activeSpeakerEmail.size() <= 255))
+        && (!('speakingStartedAt' in data) || data.speakingStartedAt == null || data.speakingStartedAt is timestamp)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidIntercomTransmission(data) {
+      return data.keys().hasAll([
+          'channelId',
+          'senderUid',
+          'senderName',
+          'senderEmail',
+          'mimeType',
+          'audioBase64',
+          'durationMs',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'channelId',
+          'senderUid',
+          'senderName',
+          'senderEmail',
+          'mimeType',
+          'audioBase64',
+          'durationMs',
+          'createdAt'
+        ])
+        && data.channelId is string
+        && data.channelId.size() >= 1
+        && data.channelId.size() <= 128
+        && data.channelId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.senderUid is string
+        && data.senderUid.size() >= 1
+        && data.senderUid.size() <= 128
+        && data.senderUid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.senderName is string
+        && data.senderName.size() >= 1
+        && data.senderName.size() <= 120
+        && data.senderEmail is string
+        && data.senderEmail.size() >= 3
+        && data.senderEmail.size() <= 255
+        && data.mimeType is string
+        && data.mimeType.size() >= 5
+        && data.mimeType.size() <= 80
+        && data.mimeType.matches('^audio/.*$')
+        && data.audioBase64 is string
+        && data.audioBase64.size() >= 16
+        && data.audioBase64.size() <= 750000
+        && data.durationMs is int
+        && data.durationMs >= 100
+        && data.durationMs <= 35000
+        && data.createdAt is timestamp;
+    }
+
+    function isValidIntercomListener(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'lastSeen'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'lastSeen'])
+        && data.uid is string
+        && data.uid.size() >= 1
+        && data.uid.size() <= 128
+        && data.uid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 120
+        && data.email is string
+        && data.email.size() >= 3
+        && data.email.size() <= 255
+        && data.lastSeen is timestamp;
+    }
+
+    match /intercom_channels/{channelId} {
+      allow get: if isAuthorizedUser() && isValidId(channelId);
+      allow list: if isAuthorizedUser();
+
+      allow create: if isAuthorizedUser()
+        && isValidId(channelId)
+        && isValidIntercomChannel(incoming())
+        && incoming().id == channelId
+        && incoming().createdByEmail == request.auth.token.email
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          isOwner()
+          || (
+            incoming().isDefault == true
+            && channelId in ['ch-komando', 'ch-evakuasi', 'ch-medis', 'ch-darurat']
+          )
+        );
+
+      allow update: if isAuthorizedUser()
+        && isValidId(channelId)
+        && isValidIntercomChannel(incoming())
+        && incoming().id == existing().id
+        && incoming().isDefault == existing().isDefault
+        && incoming().createdByEmail == existing().createdByEmail
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isOwner()
+          || (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'activeSpeakerUid',
+              'activeSpeakerName',
+              'activeSpeakerEmail',
+              'speakingStartedAt',
+              'updatedAt'
+            ])
+            && (
+              (
+                incoming().activeSpeakerUid == request.auth.uid
+                && incoming().activeSpeakerEmail == request.auth.token.email
+              )
+              || incoming().activeSpeakerUid == null
+            )
+          )
+        );
+
+      allow delete: if isOwner()
+        && isValidId(channelId)
+        && existing().isDefault == false;
+
+      match /transmissions/{txId} {
+        allow get: if isAuthorizedUser() && isValidId(channelId) && isValidId(txId);
+        allow list: if isAuthorizedUser() && isValidId(channelId);
+
+        allow create: if isAuthorizedUser()
+          && isValidId(channelId)
+          && isValidId(txId)
+          && isValidIntercomTransmission(incoming())
+          && incoming().channelId == channelId
+          && incoming().senderUid == request.auth.uid
+          && incoming().senderEmail == request.auth.token.email
+          && incoming().createdAt == request.time;
+
+        allow update: if false;
+        allow delete: if isOwner() && isValidId(channelId) && isValidId(txId);
+      }
+
+      match /listeners/{userId} {
+        allow get: if isAuthorizedUser() && isValidId(channelId) && isValidId(userId);
+        allow list: if isAuthorizedUser() && isValidId(channelId);
+
+        allow create, update: if isAuthorizedUser()
+          && isValidId(channelId)
+          && isValidId(userId)
+          && userId == request.auth.uid
+          && isValidIntercomListener(incoming())
+          && incoming().uid == request.auth.uid
+          && incoming().email == request.auth.token.email
+          && incoming().lastSeen == request.time;
+
+        allow delete: if isAuthorizedUser()
+          && isValidId(channelId)
+          && isValidId(userId)
+          && (userId == request.auth.uid || isOwner());
+      }
+    }
   }
 }

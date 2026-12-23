@@ -2,6 +2,7 @@ import React from 'react';
 import {
   Map as MapIcon,
   Users,
+  Radio,
   Settings,
   ClipboardList,
   UserPlus,
@@ -17,6 +18,7 @@ interface AdaptiveNavProps {
   absentCount: number;
   uniqueLogCount: number;
   pendingApprovalCount: number;
+  intercomLiveActive?: boolean;
   onSelectTab: (tab: ActiveTab) => void;
   onOpenUniqueLog: () => void;
   onOpenFieldCheckin: () => void;
@@ -30,6 +32,7 @@ export const AdaptiveNav: React.FC<AdaptiveNavProps> = ({
   absentCount,
   uniqueLogCount,
   pendingApprovalCount,
+  intercomLiveActive = false,
   onSelectTab,
   onOpenUniqueLog,
   onOpenFieldCheckin,
@@ -42,6 +45,7 @@ export const AdaptiveNav: React.FC<AdaptiveNavProps> = ({
     icon: React.ComponentType<{className?: string}>;
     badge?: number;
     badgeColor?: string;
+    hasLiveDot?: boolean;
   }> = [
     {
       id: 'peta',
@@ -56,6 +60,13 @@ export const AdaptiveNav: React.FC<AdaptiveNavProps> = ({
       icon: Users,
       badge: absentCount > 0 ? absentCount : undefined,
       badgeColor: 'text-red-700',
+    },
+    {
+      id: 'interkom',
+      label: 'Interkom',
+      sublabel: 'Handy Talky Suara',
+      icon: Radio,
+      hasLiveDot: intercomLiveActive,
     },
     ...(isOwner
       ? [
@@ -77,7 +88,7 @@ export const AdaptiveNav: React.FC<AdaptiveNavProps> = ({
       : []),
   ];
 
-  // Mobile Android-style bottom navigation items (all menu choices in the fixed bottom footer)
+  // Mobile Android-style bottom navigation items (Peta, Karyawan, Interkom for all; + Approval & Pengaturan for Owner)
   const mobileFooterItems: Array<{
     key: string;
     label: string;
@@ -85,6 +96,7 @@ export const AdaptiveNav: React.FC<AdaptiveNavProps> = ({
     isActive: boolean;
     badge?: number;
     badgeTone?: 'red' | 'amber' | 'slate';
+    hasLiveDot?: boolean;
     onClick: () => void;
   }> = [
     {
@@ -103,17 +115,16 @@ export const AdaptiveNav: React.FC<AdaptiveNavProps> = ({
       badgeTone: 'red',
       onClick: () => onSelectTab('karyawan'),
     },
+    {
+      key: 'interkom',
+      label: 'Interkom',
+      icon: Radio,
+      isActive: activeTab === 'interkom',
+      hasLiveDot: intercomLiveActive,
+      onClick: () => onSelectTab('interkom'),
+    },
     ...(isOwner
       ? [
-          {
-            key: 'log',
-            label: 'Log Unik',
-            icon: ClipboardList,
-            isActive: false,
-            badge: uniqueLogCount > 0 ? uniqueLogCount : undefined,
-            badgeTone: 'slate' as const,
-            onClick: onOpenUniqueLog,
-          },
           {
             key: 'approval',
             label: 'Approval',
@@ -170,9 +181,17 @@ export const AdaptiveNav: React.FC<AdaptiveNavProps> = ({
                 }`}
               >
                 <div className="flex items-center gap-3 min-w-0">
-                  <Icon
-                    className={`w-5 h-5 shrink-0 ${isActive ? 'text-white' : 'text-slate-500'}`}
-                  />
+                  <div className="relative shrink-0">
+                    <Icon
+                      className={`w-5 h-5 ${isActive ? 'text-white' : 'text-slate-500'}`}
+                    />
+                    {item.hasLiveDot && (
+                      <span
+                        className="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-emerald-500 ring-2 ring-white animate-pulse"
+                        aria-hidden="true"
+                      />
+                    )}
+                  </div>
                   <div className="min-w-0">
                     <div className="text-sm font-semibold leading-tight truncate">{item.label}</div>
                     <div
@@ -250,7 +269,7 @@ export const AdaptiveNav: React.FC<AdaptiveNavProps> = ({
       >
         <div
           className={`grid min-h-[64px] px-1 py-1 ${
-            mobileFooterItems.length === 5 ? 'grid-cols-5' : 'grid-cols-2'
+            mobileFooterItems.length === 5 ? 'grid-cols-5' : 'grid-cols-3'
           }`}
         >
           {mobileFooterItems.map((item) => {
@@ -273,6 +292,12 @@ export const AdaptiveNav: React.FC<AdaptiveNavProps> = ({
                   }`}
                 >
                   <Icon className="w-5 h-5" />
+                  {item.hasLiveDot && (
+                    <span
+                      className="absolute top-0.5 right-1.5 w-2.5 h-2.5 rounded-full bg-emerald-400 ring-2 ring-[#0B1F4D] animate-pulse"
+                      aria-hidden="true"
+                    />
+                  )}
                   {item.badge !== undefined && (
                     <span
                       className={`absolute -top-1 -right-1 font-mono text-[9px] leading-none font-bold px-1 py-0.5 rounded-full bg-white shadow-2xs ${

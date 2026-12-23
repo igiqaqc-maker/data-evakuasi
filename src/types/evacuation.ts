@@ -9,7 +9,7 @@ export const DEFAULT_ASSEMBLY_POINT_NAMES = [
   'Tikum MTC',
 ] as const;
 
-export type ActiveTab = 'peta' | 'karyawan' | 'approval' | 'pengaturan';
+export type ActiveTab = 'peta' | 'karyawan' | 'interkom' | 'approval' | 'pengaturan';
 
 export type SyncStatus = 'LIVE' | 'OFFLINE' | 'DIHENTIKAN';
 
@@ -138,3 +138,72 @@ export interface EvacuationSnapshot {
   assemblyPoints: AssemblyPointSummary[];
   availableLocationNames: string[];
 }
+
+export interface IntercomChannelDoc {
+  id: string;
+  code: string;
+  name: string;
+  description: string;
+  isDefault: boolean;
+  createdByEmail: string;
+  activeSpeakerUid: string | null;
+  activeSpeakerName: string | null;
+  activeSpeakerEmail: string | null;
+  speakingStartedAtMs: number | null;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface IntercomTransmissionDoc {
+  id: string;
+  channelId: string;
+  senderUid: string;
+  senderName: string;
+  senderEmail: string;
+  mimeType: string;
+  audioBase64: string;
+  durationMs: number;
+  createdAtMs: number;
+}
+
+export interface IntercomListenerDoc {
+  id: string;
+  uid: string;
+  displayName: string;
+  email: string;
+  lastSeenMs: number;
+}
+
+export interface DefaultIntercomChannelSeed {
+  id: string;
+  code: string;
+  name: string;
+  description: string;
+}
+
+export const DEFAULT_INTERCOM_CHANNELS: readonly DefaultIntercomChannelSeed[] = [
+  {
+    id: 'ch-komando',
+    code: 'CH 01',
+    name: 'Komando Utama',
+    description: 'Koordinasi pusat komando & instruksi evakuasi umum',
+  },
+  {
+    id: 'ch-evakuasi',
+    code: 'CH 02',
+    name: 'Tim Evakuasi',
+    description: 'Koordinasi regu evakuasi & pelaporan titik kumpul',
+  },
+  {
+    id: 'ch-medis',
+    code: 'CH 03',
+    name: 'Medis & P3K',
+    description: 'Penanganan darurat medis & bantuan P3K lapangan',
+  },
+  {
+    id: 'ch-darurat',
+    code: 'CH 04',
+    name: 'Keamanan & Darurat',
+    description: 'Peringatan darurat, pengamanan area & respons cepat',
+  },
+] as const;

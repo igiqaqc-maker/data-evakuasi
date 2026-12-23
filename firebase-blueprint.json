@@ -154,6 +154,150 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "IntercomChannel": {
+      "title": "IntercomChannel",
+      "description": "Saluran komunikasi suara Handy Talky multi-channel lengkap dengan status pembicara aktif (floor lock).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "code": {
+          "type": "string",
+          "maxLength": 20
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "isDefault": {
+          "type": "boolean"
+        },
+        "createdByEmail": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 255
+        },
+        "activeSpeakerUid": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "activeSpeakerName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "activeSpeakerEmail": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 255
+        },
+        "speakingStartedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "code",
+        "name",
+        "description",
+        "isDefault",
+        "createdByEmail",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "IntercomTransmission": {
+      "title": "IntercomTransmission",
+      "description": "Transmisi rekaman suara singkat real-time pada channel interkom.",
+      "type": "object",
+      "properties": {
+        "channelId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "senderUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "senderName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "senderEmail": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 255
+        },
+        "mimeType": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "audioBase64": {
+          "type": "string",
+          "maxLength": 750000
+        },
+        "durationMs": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "channelId",
+        "senderUid",
+        "senderName",
+        "senderEmail",
+        "mimeType",
+        "audioBase64",
+        "durationMs",
+        "createdAt"
+      ]
+    },
+    "IntercomListener": {
+      "title": "IntercomListener",
+      "description": "Status kehadiran (standby) pengguna pada channel interkom.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 255
+        },
+        "lastSeen": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "displayName", "email", "lastSeen"]
     }
   },
   "firestore": {
@@ -168,6 +312,24 @@
         "$ref": "#/entities/SheetWriteRequest"
       },
       "description": "Antrean persetujuan unggahan CSV/XLS/XLSX ke Google Sheets Master Karyawan."
+    },
+    "/intercom_channels/{channelId}": {
+      "schema": {
+        "$ref": "#/entities/IntercomChannel"
+      },
+      "description": "Daftar channel Interkom Handy Talky dan status floor-lock pembicara aktif."
+    },
+    "/intercom_channels/{channelId}/transmissions/{txId}": {
+      "schema": {
+        "$ref": "#/entities/IntercomTransmission"
+      },
+      "description": "Riwayat dan siaran suara real-time untuk tiap channel Interkom."
+    },
+    "/intercom_channels/{channelId}/listeners/{userId}": {
+      "schema": {
+        "$ref": "#/entities/IntercomListener"
+      },
+      "description": "Daftar personel yang sedang standby mendengarkan channel Interkom."
     }
   }
 }
