@@ -92,7 +92,13 @@ export default defineConfig(() => {
           skipWaiting: true,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
           globIgnores: ['**/version.json'],
-          navigateFallbackDenylist: [/^\/version\.json/i, /^\/sw\.js$/i, /^\/manifest\.webmanifest$/i],
+          navigateFallbackDenylist: [
+            /^\/version\.json/i,
+            /^\/sw\.js$/i,
+            /^\/manifest\.webmanifest$/i,
+            /^\/api\//i,
+            /^\/ws\//i,
+          ],
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           runtimeCaching: [
             {

@@ -9,7 +9,6 @@ import {
   EmployeeRecord,
   IntercomChannelDoc,
   IntercomListenerDoc,
-  IntercomTransmissionDoc,
   OWNER_EMAIL,
   ParsedSpreadsheetFile,
   PollingIntervalSec,
@@ -59,36 +58,24 @@ import {
 } from './lib/firestoreRequests';
 import {
   ActiveLiveMicStreamer,
-  AudioPlaybackHandle,
   DEFAULT_VOLUME_BOOST,
-  LiveVoiceChunk,
-  LiveVoiceStreamPlayer,
   MAX_VOLUME_BOOST,
-  playBase64Audio,
+  MultiSpeakerStreamPlayer,
   playRogerBeep,
-  playRxStartTone,
   playTxStartTone,
   recoverPlaybackAudio,
   setMasterRadioVolume,
-  startLiveMicStream,
+  startBinaryMicStream,
   unlockRadioAudio,
 } from './lib/intercomAudio';
 import {
-  acquireChannelFloor,
   createCustomIntercomChannel,
   deleteCustomIntercomChannel,
   ensureDefaultIntercomChannels,
-  heartbeatChannelListener,
-  isChannelSpeakerActive,
-  releaseChannelFloor,
-  removeChannelListener,
-  sendIntercomTransmission,
-  subscribeChannelListeners,
-  subscribeChannelTransmissions,
   subscribeIntercomChannels,
 } from './lib/intercomService';
 import {HeadsetPttController} from './lib/headsetPtt';
-import {ChannelRtcManager} from './lib/webrtcIntercom';
+import {WsConnectionState, WsIntercomClient, WsPeerInfo} from './lib/wsIntercom';
 import {setPwaAutoUpdateBusy} from './lib/pwaAutoUpdate';
 import {computeEvacuationSnapshot} from './lib/evacuationEngine';
 import {exportManagementReportExcel, exportManagementReportPdf} from './lib/reports';
@@ -280,34 +267,24 @@ function EvacuationAppContent() {
     {},
   );
   const [intercomError, setIntercomError] = useState<string | null>(null);
-  const [rtcConnectedCount, setRtcConnectedCount] = useState<number>(0);
-  const [rtcSpeakersByUid, setRtcSpeakersByUid] = useState<Record<string, string>>({});
+  const [wsState, setWsState] = useState<WsConnectionState>('offline');
+  const [wsLatencyMs, setWsLatencyMs] = useState<number | null>(null);
+  const [wsPeers, setWsPeers] = useState<WsPeerInfo[]>([]);
+  const [wsActiveSpeakers, setWsActiveSpeakers] = useState<Record<number, string>>({});
 
   const activeStreamerRef = useRef<ActiveLiveMicStreamer | null>(null);
-  const rtcManagerRef = useRef<ChannelRtcManager | null>(null);
-  const txNeedsFirestoreFallbackRef = useRef<boolean>(true);
-  const playersByChannelRef = useRef<Map<string, LiveVoiceStreamPlayer>>(new Map());
-  const pendingUlawPacketsRef = useRef<
-    Array<{channelId: string; base64: string; senderName: string}>
-  >([]);
+  const wsClientRef = useRef<WsIntercomClient | null>(null);
+  const streamPlayerRef = useRef<MultiSpeakerStreamPlayer | null>(null);
   const headsetPttControllerRef = useRef<HeadsetPttController | null>(null);
-  const txChannelRef = useRef<string | null>(null);
   const txStartingRef = useRef(false);
-  const playbackQueueRef = useRef<Array<{channelId: string; tx: IntercomTransmissionDoc}>>([]);
-  const currentPlaybackRef = useRef<AudioPlaybackHandle | null>(null);
-  const isPlayingAudioRef = useRef(false);
-  const seenTxIdsByChannelRef = useRef<Map<string, Set<string>>>(new Map());
-  const bootstrappedChannelsRef = useRef<Set<string>>(new Set());
   const activeChannelIdRef = useRef(activeIntercomChannelId);
   const speakerEnabledRef = useRef(intercomSpeakerEnabled);
   const rogerBeepRef = useRef(intercomRogerBeep);
   const volumeRef = useRef(intercomVolume);
-  const intercomListenersRef = useRef<IntercomListenerDoc[]>(intercomListeners);
   activeChannelIdRef.current = activeIntercomChannelId;
   speakerEnabledRef.current = intercomSpeakerEnabled;
   rogerBeepRef.current = intercomRogerBeep;
   volumeRef.current = intercomVolume;
-  intercomListenersRef.current = intercomListeners;
 
   const isOwner = Boolean(
     user?.email && user.email.toLowerCase() === OWNER_EMAIL && user.emailVerified,
@@ -685,25 +662,17 @@ function EvacuationAppContent() {
     syncFromGoogleSheets,
   ]);
 
-  // 9. Global Handy Talky Intercom: Multi-Channel Live Stream Receivers & Boosted Master Bus
-  const getOrCreateChannelPlayer = useCallback((channelId: string): LiveVoiceStreamPlayer => {
-    let player = playersByChannelRef.current.get(channelId);
+  // 9. Global Handy Talky Intercom: Zero-Delay Multi-Speaker Binary Receiver & Boosted Master Bus
+  const getOrCreateChannelPlayer = useCallback((): MultiSpeakerStreamPlayer => {
+    let player = streamPlayerRef.current;
     if (!player) {
-      player = new LiveVoiceStreamPlayer({
-        onStateChange: (speaker) => {
-          setPlayingSpeakersByChannel((prev) => {
-            if (!speaker) {
-              if (!(channelId in prev)) return prev;
-              const next = {...prev};
-              delete next[channelId];
-              return next;
-            }
-            if (prev[channelId] === speaker) return prev;
-            return {...prev, [channelId]: speaker};
-          });
+      player = new MultiSpeakerStreamPlayer({
+        onActiveSpeakersChange: (speaker) => {
+          const chId = activeChannelIdRef.current;
+          setPlayingSpeakersByChannel(() => (speaker && chId ? {[chId]: speaker} : {}));
         },
       });
-      playersByChannelRef.current.set(channelId, player);
+      streamPlayerRef.current = player;
     }
     player.setRogerBeepEnabled(rogerBeepRef.current);
     return player;
@@ -714,103 +683,15 @@ function EvacuationAppContent() {
   }, [intercomVolume]);
 
   useEffect(() => {
-    for (const player of playersByChannelRef.current.values()) {
-      player.setRogerBeepEnabled(intercomRogerBeep);
-    }
+    streamPlayerRef.current?.setRogerBeepEnabled(intercomRogerBeep);
   }, [intercomRogerBeep]);
 
   const stopCurrentAudioPlayback = useCallback(() => {
-    playbackQueueRef.current = [];
-    pendingUlawPacketsRef.current = [];
-    for (const player of playersByChannelRef.current.values()) {
-      player.stop();
-    }
-    if (currentPlaybackRef.current) {
-      currentPlaybackRef.current.stop();
-      currentPlaybackRef.current = null;
-    }
-    isPlayingAudioRef.current = false;
+    streamPlayerRef.current?.stop();
     setPlayingSpeakersByChannel({});
   }, []);
 
-  const flushPendingUlawPackets = useCallback(() => {
-    if (!speakerEnabledRef.current || pendingUlawPacketsRef.current.length === 0) return;
-    while (pendingUlawPacketsRef.current.length > 0) {
-      const next = pendingUlawPacketsRef.current[0];
-      // Discard any packet that does not belong to the currently selected channel
-      if (next.channelId !== activeChannelIdRef.current) {
-        pendingUlawPacketsRef.current.shift();
-        continue;
-      }
-      const player = getOrCreateChannelPlayer(next.channelId);
-      const played = player.enqueueUlawPacket({
-        base64: next.base64,
-        senderName: next.senderName,
-      });
-      if (!played) break;
-      pendingUlawPacketsRef.current.shift();
-    }
-  }, [getOrCreateChannelPlayer]);
-
-  const drainPlaybackQueue = useCallback(async () => {
-    if (isPlayingAudioRef.current) return;
-    if (!speakerEnabledRef.current) {
-      playbackQueueRef.current = [];
-      return;
-    }
-    isPlayingAudioRef.current = true;
-
-    try {
-      while (playbackQueueRef.current.length > 0 && speakerEnabledRef.current) {
-        const nextItem = playbackQueueRef.current.shift()!;
-        const {channelId, tx: nextTx} = nextItem;
-        setPlayingSpeakersByChannel((prev) => ({...prev, [channelId]: nextTx.senderName}));
-
-        if (rogerBeepRef.current) {
-          playRxStartTone(volumeRef.current);
-        }
-
-        const handle = playBase64Audio({
-          base64: nextTx.audioBase64,
-          mimeType: nextTx.mimeType,
-          volume: volumeRef.current,
-        });
-        currentPlaybackRef.current = handle;
-
-        try {
-          await handle.promise;
-          if (rogerBeepRef.current && speakerEnabledRef.current) {
-            playRogerBeep(volumeRef.current);
-          }
-        } catch (err) {
-          const msg = err instanceof Error ? err.message.toLowerCase() : '';
-          const name = (err as {name?: string})?.name ?? '';
-          if (
-            name === 'NotAllowedError' ||
-            msg.includes('not allowed') ||
-            msg.includes('autoplay') ||
-            msg.includes("user didn't interact") ||
-            msg.includes('interact')
-          ) {
-            playbackQueueRef.current.unshift(nextItem);
-            break;
-          }
-        } finally {
-          currentPlaybackRef.current = null;
-          setPlayingSpeakersByChannel((prev) => {
-            if (!(channelId in prev)) return prev;
-            const next = {...prev};
-            delete next[channelId];
-            return next;
-          });
-        }
-      }
-    } finally {
-      isPlayingAudioRef.current = false;
-    }
-  }, []);
-
-  // Aggressively auto-unlock & heal Web Audio loudspeaker on interactions & resume events (Pixel-safe)
+  // Aggressively auto-unlock Web Audio loudspeaker on interactions & resume events (Pixel-safe)
   useEffect(() => {
     if (!isApprovedMember) return;
     const ensureSpeakerReady = (healFreeze = false) => {
@@ -819,10 +700,6 @@ function EvacuationAppContent() {
       void wakePromise.then((unlocked) => {
         if (unlocked) {
           setMasterRadioVolume(volumeRef.current);
-          flushPendingUlawPackets();
-          if (speakerEnabledRef.current && playbackQueueRef.current.length > 0) {
-            void drainPlaybackQueue();
-          }
         }
       });
     };
@@ -852,7 +729,7 @@ function EvacuationAppContent() {
       window.removeEventListener('online', onResume);
       document.removeEventListener('visibilitychange', onVisibilityOrFocus);
     };
-  }, [isApprovedMember, drainPlaybackQueue, flushPendingUlawPackets]);
+  }, [isApprovedMember]);
 
   // 10. Global Intercom Channel Subscription & Default Seeding
   useEffect(() => {
@@ -890,269 +767,125 @@ function EvacuationAppContent() {
     };
   }, [isApprovedMember, user, isOnline, activeIntercomChannelId, stopCurrentAudioPlayback]);
 
-  // 11a. Strict Single-Channel RX Subscription (ONLY the selected channel is connected)
+  // 11. Zero-Delay Binary WebSocket Relay (strictly isolated to the selected channel, zero Firestore audio writes)
   useEffect(() => {
-    if (!isApprovedMember || !user || !activeIntercomChannelId) {
-      bootstrappedChannelsRef.current.clear();
-      seenTxIdsByChannelRef.current.clear();
+    if (!isApprovedMember || !user || !isOnline) {
+      setWsState(isOnline ? 'offline' : 'offline');
+      setWsLatencyMs(null);
+      setWsPeers([]);
+      setWsActiveSpeakers({});
       stopCurrentAudioPlayback();
       return;
     }
 
-    const channelId = activeIntercomChannelId;
-    // Immediately silence any audio or queued packets from the previously selected channel
-    stopCurrentAudioPlayback();
-    bootstrappedChannelsRef.current.delete(channelId);
-    const seenSet = new Set<string>();
-    seenTxIdsByChannelRef.current.set(channelId, seenSet);
-
-    let maxServerMs = 0;
-    const unsub = subscribeChannelTransmissions(
-      channelId,
-      (list, isInitial) => {
-        // Hard isolation guard against stale async callbacks after channel switch
-        if (channelId !== activeChannelIdRef.current) return;
-
-        if (isInitial || !bootstrappedChannelsRef.current.has(channelId)) {
-          // Skip historical entries & anchor server clock baseline (immune to device clock skew)
-          for (const tx of list) {
-            seenSet.add(tx.id);
-            if (tx.createdAtMs > maxServerMs) maxServerMs = tx.createdAtMs;
-          }
-          bootstrappedChannelsRef.current.add(channelId);
-          return;
-        }
-
-        for (const tx of list) {
-          if (tx.createdAtMs > maxServerMs) maxServerMs = tx.createdAtMs;
-        }
-
-        const freshIncoming = list
-          .filter((tx) => !seenSet.has(tx.id) && tx.channelId === channelId)
-          .sort((a, b) => {
-            // Preserve exact sequence order inside the same stream even when timestamps tie
-            const aPrefix = a.id.slice(0, a.id.lastIndexOf('_'));
-            const bPrefix = b.id.slice(0, b.id.lastIndexOf('_'));
-            if (aPrefix && aPrefix === bPrefix) {
-              return a.id.localeCompare(b.id);
-            }
-            if (a.createdAtMs !== b.createdAtMs) return a.createdAtMs - b.createdAtMs;
-            return a.id.localeCompare(b.id);
-          });
-
-        const livePlayer = getOrCreateChannelPlayer(channelId);
-
-        for (const tx of freshIncoming) {
-          seenSet.add(tx.id);
-          // Bound memory for long multi-hour sessions
-          if (seenSet.size > 400) {
-            const oldest = seenSet.values().next().value;
-            if (oldest) seenSet.delete(oldest);
-          }
-          // Only skip truly stale backlog (>10s behind server clock, immune to phone clock skew)
-          if (maxServerMs > 0 && maxServerMs - tx.createdAtMs > 10_000) continue;
-          if (tx.senderUid === user.uid || !speakerEnabledRef.current) continue;
-          // Anti-echo: drop Firestore μ-law fallback packets when direct WebRTC P2P is active for this sender
-          if (rtcManagerRef.current?.isPeerReceivingDirectRtc(tx.senderUid)) continue;
-
-          if (livePlayer.isUlawMime(tx.mimeType)) {
-            const ok = livePlayer.enqueueUlawPacket({
-              base64: tx.audioBase64,
-              senderName: tx.senderName,
-            });
-            if (!ok) {
-              pendingUlawPacketsRef.current.push({
-                channelId,
-                base64: tx.audioBase64,
-                senderName: tx.senderName,
-              });
-              // Keep latest 10 buffered live packets for the selected channel until AudioContext resumes
-              if (pendingUlawPacketsRef.current.length > 10) {
-                pendingUlawPacketsRef.current.shift();
-              }
-            }
-          } else {
-            playbackQueueRef.current.push({channelId, tx});
-          }
-        }
-
-        if (playbackQueueRef.current.length > 0 && speakerEnabledRef.current) {
-          void drainPlaybackQueue();
-        }
-      },
-      () => {
-        // Logged by handleFirestoreError
-      },
-    );
-
-    return () => {
-      unsub();
-      stopCurrentAudioPlayback();
-    };
-  }, [
-    isApprovedMember,
-    user,
-    activeIntercomChannelId,
-    drainPlaybackQueue,
-    getOrCreateChannelPlayer,
-    stopCurrentAudioPlayback,
-  ]);
-
-  // 11b. Active TX Channel Standby Presence Subscription & Heartbeat
-  useEffect(() => {
-    if (!isApprovedMember || !user || !activeIntercomChannelId) return;
-
-    const channelId = activeIntercomChannelId;
-    const unsubListeners = subscribeChannelListeners(
-      channelId,
-      (list) => setIntercomListeners(list),
-      () => {
-        // Logged by handleFirestoreError
-      },
-    );
-
-    if (isOnline) {
-      void heartbeatChannelListener({channelId, user});
-    }
-    const heartbeatTimer = window.setInterval(() => {
-      if (navigator.onLine) {
-        void heartbeatChannelListener({channelId, user});
-      }
-    }, 25_000);
-
-    const handleBeforeUnload = () => {
-      void removeChannelListener({channelId, uid: user.uid});
-    };
-    window.addEventListener('beforeunload', handleBeforeUnload);
-
-    return () => {
-      unsubListeners();
-      window.clearInterval(heartbeatTimer);
-      window.removeEventListener('beforeunload', handleBeforeUnload);
-      void removeChannelListener({channelId, uid: user.uid});
-    };
-  }, [isApprovedMember, user, activeIntercomChannelId, isOnline]);
-
-  // 11c. Pre-warmed Hybrid WebRTC P2P Manager (strictly isolated to the selected channel)
-  useEffect(() => {
-    if (!isApprovedMember || !user || !activeIntercomChannelId || !isOnline) {
-      setRtcConnectedCount(0);
-      setRtcSpeakersByUid({});
-      return;
-    }
-
-    const manager = new ChannelRtcManager({
-      channelId: activeIntercomChannelId,
+    const client = new WsIntercomClient({
       user,
+      channelId: activeChannelIdRef.current,
       callbacks: {
-        onStatusChange: ({connectedCount, activeSpeakers}) => {
-          setRtcConnectedCount(connectedCount);
-          setRtcSpeakersByUid(activeSpeakers);
+        onConnectionState: (st) => {
+          setWsState(st);
+          if (st === 'connected') setIntercomError(null);
         },
+        onLatencyMs: (rtt) => setWsLatencyMs(rtt),
+        onPeersChange: (peers) => setWsPeers(peers),
+        onActiveSpeakersChange: (speakers) => setWsActiveSpeakers(speakers),
+        onAudioFrame: ({slot, ulawBytes, senderName}) => {
+          if (!speakerEnabledRef.current) return;
+          const player = getOrCreateChannelPlayer();
+          player.enqueueRawUlawFrame({slot, ulawBytes, senderName});
+        },
+        onError: (msg) => setIntercomError(msg),
       },
     });
-    manager.setSpeakerEnabled(speakerEnabledRef.current);
-    rtcManagerRef.current = manager;
-    if (intercomListenersRef.current.length > 0) {
-      manager.syncListeners(intercomListenersRef.current);
-    }
+    wsClientRef.current = client;
 
     return () => {
-      manager.destroy();
-      if (rtcManagerRef.current === manager) {
-        rtcManagerRef.current = null;
+      client.destroy();
+      if (wsClientRef.current === client) {
+        wsClientRef.current = null;
       }
-      setRtcConnectedCount(0);
-      setRtcSpeakersByUid({});
+      setWsPeers([]);
+      setWsActiveSpeakers({});
+      setWsLatencyMs(null);
+      stopCurrentAudioPlayback();
     };
-  }, [isApprovedMember, user, activeIntercomChannelId, isOnline]);
+  }, [isApprovedMember, user, isOnline, getOrCreateChannelPlayer, stopCurrentAudioPlayback]);
 
+  // Keep instant channel switch synchronized over the open WebSocket
   useEffect(() => {
-    rtcManagerRef.current?.syncListeners(intercomListeners);
-  }, [intercomListeners, isApprovedMember, activeIntercomChannelId, isOnline]);
+    if (!activeIntercomChannelId) return;
+    stopCurrentAudioPlayback();
+    wsClientRef.current?.switchChannel(activeIntercomChannelId);
+  }, [activeIntercomChannelId, stopCurrentAudioPlayback]);
 
+  // Mirror real-time WS room peers into the existing channel listener UI list (zero Firestore heartbeat writes)
   useEffect(() => {
-    rtcManagerRef.current?.setSpeakerEnabled(intercomSpeakerEnabled);
-  }, [intercomSpeakerEnabled]);
-
-  // Immediately stream each 150ms (80ms first burst) live voice chunk to Firestore
-  const publishLiveVoiceChunk = useCallback(
-    (channelId: string, chunk: LiveVoiceChunk) => {
-      if (!user) return;
-      const customTxId = `tx_${chunk.streamId}_${String(chunk.seq).padStart(4, '0')}`;
-      void sendIntercomTransmission({
-        channelId,
-        user,
-        mimeType: chunk.mimeType,
-        audioBase64: chunk.base64,
-        durationMs: chunk.durationMs,
-        customTxId,
-      }).catch((err) => {
-        const msg =
-          err instanceof Error ? err.message : 'Gagal mengirim siaran suara real-time.';
-        setIntercomError(msg);
-      });
-    },
-    [user],
-  );
+    if (!user) {
+      setIntercomListeners([]);
+      return;
+    }
+    const selfName = user.displayName?.trim() || (user.email?.split('@')[0] ?? 'Anda');
+    const selfDoc: IntercomListenerDoc = {
+      id: user.uid,
+      uid: user.uid,
+      displayName: selfName,
+      email: user.email ?? '',
+      lastSeenMs: Date.now(),
+    };
+    const remoteDocs: IntercomListenerDoc[] = wsPeers.map((p) => ({
+      id: p.uid,
+      uid: p.uid,
+      displayName: p.displayName,
+      email: p.email,
+      lastSeenMs: Date.now(),
+    }));
+    setIntercomListeners([selfDoc, ...remoteDocs]);
+  }, [user, wsPeers]);
 
   const handleStartIntercomTransmit = useCallback(async () => {
     if (!user || !isOnline || activeStreamerRef.current || txStartingRef.current) return;
+    if (!wsClientRef.current?.isConnected()) {
+      const msg = 'Server suara real-time sedang menghubungkan ulang. Coba sebentar lagi.';
+      setIntercomError(msg);
+      showToast('info', msg);
+      return;
+    }
+
     txStartingRef.current = true;
     setIntercomError(null);
     headsetPttControllerRef.current?.setAudioBusy(true);
-    stopCurrentAudioPlayback();
-
-    const channelId = activeIntercomChannelId;
-    const remoteCount = intercomListenersRef.current.filter((l) => l.uid !== user.uid).length;
-    const rtcManager = rtcManagerRef.current;
-    txNeedsFirestoreFallbackRef.current =
-      !rtcManager || remoteCount === 0 || rtcManager.getConnectedPeerCount() < remoteCount;
 
     try {
       await unlockRadioAudio();
       setMasterRadioVolume(volumeRef.current);
 
-      const streamer = await startLiveMicStream({
-        onChunk: (chunk) => {
-          publishLiveVoiceChunk(channelId, chunk);
+      const streamer = await startBinaryMicStream({
+        onFrame: (frame) => {
+          wsClientRef.current?.sendAudioFrame(frame.seq, frame.ulawBytes);
         },
-        shouldEmitChunk: () => txNeedsFirestoreFallbackRef.current,
         onLevel: (lvl) => setMicLevel(lvl),
         onElapsed: (ms) => setTxElapsedMs(ms),
         onAutoStop: () => {
           activeStreamerRef.current = null;
-          txChannelRef.current = null;
-          txNeedsFirestoreFallbackRef.current = true;
-          void rtcManagerRef.current?.stopTransmit();
+          wsClientRef.current?.setTxActive(false);
           setIsTransmitting(false);
           setMicLevel(0);
           setTxElapsedMs(0);
-          void releaseChannelFloor(channelId);
           if (rogerBeepRef.current) {
             playRogerBeep(volumeRef.current);
           }
         },
       });
 
-      const micTrack = streamer.getMicTrack();
-      if (micTrack && rtcManagerRef.current) {
-        void rtcManagerRef.current.startTransmit(micTrack).then((res) => {
-          txNeedsFirestoreFallbackRef.current = res.needsFirestoreFallback;
-        });
-      }
-
       activeStreamerRef.current = streamer;
-      txChannelRef.current = channelId;
+      wsClientRef.current?.setTxActive(true);
       setIsTransmitting(true);
       setTxElapsedMs(0);
       if (rogerBeepRef.current) {
         playTxStartTone(volumeRef.current);
       }
-      void acquireChannelFloor({channelId, user});
     } catch (err) {
-      void rtcManagerRef.current?.stopTransmit();
-      txNeedsFirestoreFallbackRef.current = true;
+      wsClientRef.current?.setTxActive(false);
       headsetPttControllerRef.current?.setAudioBusy(false);
       void recoverPlaybackAudio();
       const msg =
@@ -1163,26 +896,16 @@ function EvacuationAppContent() {
     } finally {
       txStartingRef.current = false;
     }
-  }, [
-    user,
-    isOnline,
-    activeIntercomChannelId,
-    stopCurrentAudioPlayback,
-    publishLiveVoiceChunk,
-    showToast,
-  ]);
+  }, [user, isOnline, showToast]);
 
   const handleStopIntercomTransmitAndSend = useCallback(async () => {
     const streamer = activeStreamerRef.current;
-    const channelId = txChannelRef.current ?? activeIntercomChannelId;
     if (!streamer) return;
 
     activeStreamerRef.current = null;
-    txChannelRef.current = null;
-    txNeedsFirestoreFallbackRef.current = true;
-    void rtcManagerRef.current?.stopTransmit();
+    wsClientRef.current?.setTxActive(false);
     setIsTransmitting(false);
-    setIsSendingAudio(true);
+    setIsSendingAudio(false);
     setMicLevel(0);
     setTxElapsedMs(0);
 
@@ -1192,42 +915,31 @@ function EvacuationAppContent() {
         playRogerBeep(volumeRef.current);
       }
     } finally {
-      setIsSendingAudio(false);
-      void releaseChannelFloor(channelId);
       void recoverPlaybackAudio().then((ok) => {
-        if (ok) {
-          setMasterRadioVolume(volumeRef.current);
-          flushPendingUlawPackets();
-        }
+        if (ok) setMasterRadioVolume(volumeRef.current);
       });
     }
-  }, [activeIntercomChannelId, flushPendingUlawPackets]);
+  }, []);
 
   const handleCancelIntercomTransmit = useCallback(() => {
     const streamer = activeStreamerRef.current;
-    const channelId = txChannelRef.current ?? activeIntercomChannelId;
     activeStreamerRef.current = null;
-    txChannelRef.current = null;
-    txNeedsFirestoreFallbackRef.current = true;
-    void rtcManagerRef.current?.stopTransmit();
+    wsClientRef.current?.setTxActive(false);
     setIsTransmitting(false);
     setMicLevel(0);
     setTxElapsedMs(0);
     streamer?.cancel();
-    void releaseChannelFloor(channelId);
     void recoverPlaybackAudio().then((ok) => {
-      if (ok) {
-        setMasterRadioVolume(volumeRef.current);
-        flushPendingUlawPackets();
-      }
+      if (ok) setMasterRadioVolume(volumeRef.current);
     });
-  }, [activeIntercomChannelId, flushPendingUlawPackets]);
+  }, []);
 
   const handleSelectIntercomChannel = useCallback(
     (channelId: string) => {
       if (activeStreamerRef.current) return;
       if (channelId !== activeChannelIdRef.current) {
         stopCurrentAudioPlayback();
+        wsClientRef.current?.switchChannel(channelId);
       }
       setActiveIntercomChannelId(channelId);
       setIntercomError(null);
@@ -1358,67 +1070,32 @@ function EvacuationAppContent() {
   );
 
   const activeRemoteSpeakerName = useMemo(() => {
-    if (!activeIntercomChannel || !user) return null;
-    if (!isChannelSpeakerActive(activeIntercomChannel)) return null;
-    if (activeIntercomChannel.activeSpeakerUid === user.uid) return null;
-    return (
-      activeIntercomChannel.activeSpeakerName ??
-      activeIntercomChannel.activeSpeakerEmail ??
-      'Anggota'
-    );
-  }, [activeIntercomChannel, user]);
-
-  const activeRtcSpeakerName = useMemo(() => {
-    const names = Object.values(rtcSpeakersByUid);
+    const names = Object.values(wsActiveSpeakers);
     return names.length > 0 ? names[0] : null;
-  }, [rtcSpeakersByUid]);
+  }, [wsActiveSpeakers]);
 
   const effectivePlayingSpeakersByChannel = useMemo<Record<string, string>>(() => {
-    if (!activeRtcSpeakerName || !activeIntercomChannelId) return playingSpeakersByChannel;
+    if (!activeRemoteSpeakerName || !activeIntercomChannelId) return playingSpeakersByChannel;
     return {
       ...playingSpeakersByChannel,
-      [activeIntercomChannelId]: activeRtcSpeakerName,
+      [activeIntercomChannelId]: activeRemoteSpeakerName,
     };
-  }, [playingSpeakersByChannel, activeRtcSpeakerName, activeIntercomChannelId]);
-
-  const rtcTotalRemoteCount = useMemo(
-    () => (user ? intercomListeners.filter((l) => l.uid !== user.uid).length : 0),
-    [intercomListeners, user],
-  );
+  }, [playingSpeakersByChannel, activeRemoteSpeakerName, activeIntercomChannelId]);
 
   // Only surface live RX broadcasts from the currently selected channel
   const liveBroadcasts = useMemo<ActiveChannelBroadcast[]>(() => {
     if (!activeIntercomChannel) return [];
     const activeSpeaker = effectivePlayingSpeakersByChannel[activeIntercomChannel.id];
-    if (activeSpeaker) {
-      return [
-        {
-          channelId: activeIntercomChannel.id,
-          channelCode: activeIntercomChannel.code,
-          channelName: activeIntercomChannel.name,
-          speakerName: activeSpeaker,
-        },
-      ];
-    }
-    if (
-      user &&
-      isChannelSpeakerActive(activeIntercomChannel) &&
-      activeIntercomChannel.activeSpeakerUid !== user.uid
-    ) {
-      return [
-        {
-          channelId: activeIntercomChannel.id,
-          channelCode: activeIntercomChannel.code,
-          channelName: activeIntercomChannel.name,
-          speakerName:
-            activeIntercomChannel.activeSpeakerName ??
-            activeIntercomChannel.activeSpeakerEmail ??
-            'Anggota',
-        },
-      ];
-    }
-    return [];
-  }, [effectivePlayingSpeakersByChannel, activeIntercomChannel, user]);
+    if (!activeSpeaker) return [];
+    return [
+      {
+        channelId: activeIntercomChannel.id,
+        channelCode: activeIntercomChannel.code,
+        channelName: activeIntercomChannel.name,
+        speakerName: activeSpeaker,
+      },
+    ];
+  }, [effectivePlayingSpeakersByChannel, activeIntercomChannel]);
 
   const intercomLiveActive = liveBroadcasts.length > 0 || Boolean(activeRemoteSpeakerName);
 
@@ -2092,8 +1769,8 @@ function EvacuationAppContent() {
               volume={intercomVolume}
               playingSpeakersByChannel={effectivePlayingSpeakersByChannel}
               intercomError={intercomError}
-              rtcConnectedCount={rtcConnectedCount}
-              rtcTotalRemoteCount={rtcTotalRemoteCount}
+              wsConnectionState={wsState}
+              wsLatencyMs={wsLatencyMs}
               onSelectChannel={handleSelectIntercomChannel}
               onChangeTalkMode={handleChangeIntercomTalkMode}
               onToggleSpeaker={handleToggleIntercomSpeaker}

@@ -19,6 +19,7 @@ import {
 import {IntercomChannelDoc, IntercomListenerDoc} from '../types/evacuation';
 import {isChannelSpeakerActive} from '../lib/intercomService';
 import {MAX_VOLUME_BOOST} from '../lib/intercomAudio';
+import {WsConnectionState} from '../lib/wsIntercom';
 
 export type IntercomTalkMode = 'ptt' | 'lock';
 
@@ -120,8 +121,8 @@ interface IntercomViewProps {
   volume: number;
   playingSpeakersByChannel: Record<string, string>;
   intercomError: string | null;
-  rtcConnectedCount?: number;
-  rtcTotalRemoteCount?: number;
+  wsConnectionState?: WsConnectionState;
+  wsLatencyMs?: number | null;
   onSelectChannel: (channelId: string) => void;
   onChangeTalkMode: (mode: IntercomTalkMode) => void;
   onToggleSpeaker: () => void;
@@ -159,8 +160,8 @@ export const IntercomView: React.FC<IntercomViewProps> = ({
   volume,
   playingSpeakersByChannel,
   intercomError,
-  rtcConnectedCount = 0,
-  rtcTotalRemoteCount = 0,
+  wsConnectionState = 'offline',
+  wsLatencyMs = null,
   onSelectChannel,
   onChangeTalkMode,
   onToggleSpeaker,
@@ -543,19 +544,29 @@ export const IntercomView: React.FC<IntercomViewProps> = ({
                   {isOnline && (
                     <span
                       className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-mono font-bold border ${
-                        rtcConnectedCount > 0
+                        wsConnectionState === 'connected'
                           ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
-                          : 'bg-slate-50 border-slate-200 text-slate-600'
+                          : wsConnectionState === 'connecting' || wsConnectionState === 'reconnecting'
+                            ? 'bg-amber-50 border-amber-200 text-amber-700'
+                            : 'bg-slate-50 border-slate-200 text-slate-600'
                       }`}
                     >
                       <span
                         className={`w-1.5 h-1.5 rounded-full ${
-                          rtcConnectedCount > 0 ? 'bg-emerald-500' : 'bg-slate-400'
+                          wsConnectionState === 'connected'
+                            ? 'bg-emerald-500'
+                            : wsConnectionState === 'connecting' || wsConnectionState === 'reconnecting'
+                              ? 'bg-amber-500 animate-pulse'
+                              : 'bg-slate-400'
                         }`}
                       />
-                      {rtcConnectedCount > 0
-                        ? `DIRECT P2P · ${rtcConnectedCount}/${Math.max(rtcConnectedCount, rtcTotalRemoteCount)}`
-                        : 'CLOUD'}
+                      {wsConnectionState === 'connected'
+                        ? wsLatencyMs !== null
+                          ? `LIVE WS · ${wsLatencyMs} ms`
+                          : 'LIVE WS'
+                        : wsConnectionState === 'connecting' || wsConnectionState === 'reconnecting'
+                          ? 'MENGHUBUNGKAN...'
+                          : 'TERPUTUS'}
                     </span>
                   )}
                 </div>
