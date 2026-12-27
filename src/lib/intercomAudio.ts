@@ -236,7 +236,11 @@ export async function unlockRadioAudio(): Promise<boolean> {
     src.start(0);
     lastObservedTime = ctx.currentTime;
     lastObservedWallMs = Date.now();
-    return (ctx.state as AudioContextState) === 'running';
+    const ok = (ctx.state as AudioContextState) === 'running';
+    if (ok) {
+      syncAllRemoteRtcRouting(ctx);
+    }
+    return ok;
   } catch {
     return false;
   }
@@ -260,7 +264,156 @@ export async function recoverPlaybackAudio(): Promise<boolean> {
     }
   }
 
-  return unlockRadioAudio();
+  const ok = await unlockRadioAudio();
+  if (playbackAudioCtx) {
+    syncAllRemoteRtcRouting(ok ? playbackAudioCtx : null);
+  }
+  return ok;
+}
+
+// --- Remote WebRTC Stream Routing (Shared 300% Boosted Bus + Pixel Fallback) ---
+
+export interface RemoteRtcStreamHandle {
+  setEnabled: (enabled: boolean) => void;
+  detach: () => void;
+}
+
+interface RemoteRtcEntry {
+  peerUid: string;
+  stream: MediaStream;
+  audioEl: HTMLAudioElement;
+  ctx: AudioContext | null;
+  srcNode: MediaStreamAudioSourceNode | null;
+  enabled: boolean;
+}
+
+const activeRemoteRtcEntries = new Map<string, RemoteRtcEntry>();
+
+function applyRemoteRtcEntryRouting(entry: RemoteRtcEntry, ctx: AudioContext | null): void {
+  const canUseWebAudio = Boolean(ctx && ctx.state === 'running');
+  if (!entry.enabled) {
+    entry.audioEl.muted = true;
+    try {
+      entry.srcNode?.disconnect();
+    } catch {
+      // Ignore
+    }
+    entry.srcNode = null;
+    entry.ctx = null;
+    return;
+  }
+
+  if (canUseWebAudio && ctx) {
+    try {
+      if (entry.ctx !== ctx || !entry.srcNode) {
+        try {
+          entry.srcNode?.disconnect();
+        } catch {
+          // Ignore
+        }
+        entry.srcNode = ctx.createMediaStreamSource(entry.stream);
+        entry.ctx = ctx;
+      }
+      entry.srcNode.disconnect();
+      entry.srcNode.connect(getMasterOutputBus(ctx));
+      // Keep hidden <audio> muted while Web Audio plays boosted 300% output (Chrome decoder trick)
+      entry.audioEl.muted = true;
+      void entry.audioEl.play().catch(() => {});
+      return;
+    } catch {
+      // Fall through to unmuted direct HTMLAudio output for Pixel reliability
+    }
+  }
+
+  // Fallback: unmute hidden <audio> directly so Android/Pixel STREAM_MUSIC loudspeaker fires immediately
+  try {
+    entry.srcNode?.disconnect();
+  } catch {
+    // Ignore
+  }
+  entry.srcNode = null;
+  entry.ctx = null;
+  entry.audioEl.muted = masterVolume <= 0.01;
+  entry.audioEl.volume = 1.0;
+  void entry.audioEl.play().catch(() => {});
+}
+
+function syncAllRemoteRtcRouting(ctx: AudioContext | null): void {
+  for (const entry of activeRemoteRtcEntries.values()) {
+    applyRemoteRtcEntryRouting(entry, ctx);
+  }
+}
+
+export function attachRemoteWebRtcStream(
+  peerUid: string,
+  stream: MediaStream,
+  enabled = true,
+): RemoteRtcStreamHandle {
+  const existing = activeRemoteRtcEntries.get(peerUid);
+  if (existing) {
+    try {
+      existing.srcNode?.disconnect();
+    } catch {
+      // Ignore
+    }
+    try {
+      existing.audioEl.pause();
+      existing.audioEl.srcObject = null;
+    } catch {
+      // Ignore
+    }
+    activeRemoteRtcEntries.delete(peerUid);
+  }
+
+  const audioEl = new Audio();
+  audioEl.autoplay = true;
+  (audioEl as HTMLAudioElement & {playsInline?: boolean}).playsInline = true;
+  audioEl.srcObject = stream;
+  audioEl.muted = true;
+
+  const entry: RemoteRtcEntry = {
+    peerUid,
+    stream,
+    audioEl,
+    ctx: null,
+    srcNode: null,
+    enabled,
+  };
+  activeRemoteRtcEntries.set(peerUid, entry);
+
+  const ctx = getPlaybackAudioContext();
+  if (ctx && ctx.state !== 'running') {
+    void ctx.resume().then(() => {
+      if (activeRemoteRtcEntries.get(peerUid) === entry) {
+        applyRemoteRtcEntryRouting(entry, ctx);
+      }
+    }).catch(() => {});
+  }
+  applyRemoteRtcEntryRouting(entry, ctx);
+
+  return {
+    setEnabled: (nextEnabled: boolean) => {
+      entry.enabled = nextEnabled;
+      const curCtx = getPlaybackAudioContext();
+      applyRemoteRtcEntryRouting(entry, curCtx);
+    },
+    detach: () => {
+      if (activeRemoteRtcEntries.get(peerUid) === entry) {
+        activeRemoteRtcEntries.delete(peerUid);
+      }
+      try {
+        entry.srcNode?.disconnect();
+      } catch {
+        // Ignore
+      }
+      try {
+        entry.audioEl.pause();
+        entry.audioEl.srcObject = null;
+      } catch {
+        // Ignore
+      }
+    },
+  };
 }
 
 function playBeepSequence(
@@ -471,12 +624,14 @@ export interface LiveVoiceChunk {
 }
 
 export interface ActiveLiveMicStreamer {
+  getMicTrack: () => MediaStreamTrack | null;
   stop: () => Promise<void>;
   cancel: () => void;
 }
 
 export interface StartLiveMicStreamOptions {
   onChunk: (chunk: LiveVoiceChunk) => void;
+  shouldEmitChunk?: () => boolean;
   onLevel?: (level01: number) => void;
   onElapsed?: (elapsedMs: number) => void;
   onAutoStop?: () => void;
@@ -569,6 +724,7 @@ export async function startLiveMicStream(
 
   const emitSamples = (arr: number[]) => {
     if (cancelled || arr.length < 160) return;
+    if (options.shouldEmitChunk && !options.shouldEmitChunk()) return;
     let floatChunk: Float32Array;
     if (arr.length < 640) {
       floatChunk = new Float32Array(640);
@@ -657,7 +813,10 @@ export async function startLiveMicStream(
     }, 80);
   };
 
+  const micTrack = stream.getAudioTracks()[0] ?? null;
+
   return {
+    getMicTrack: () => (micTrack && micTrack.readyState === 'live' ? micTrack : null),
     stop: async () => {
       await cleanup(true);
     },

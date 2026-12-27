@@ -298,6 +298,45 @@
         }
       },
       "required": ["uid", "displayName", "email", "lastSeen"]
+    },
+    "IntercomRtcSignal": {
+      "title": "IntercomRtcSignal",
+      "description": "Pesan sinyal sementara (SDP offer/answer & kandidat ICE) untuk koneksi suara WebRTC P2P langsung antar perangkat dalam satu channel.",
+      "type": "object",
+      "properties": {
+        "channelId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fromUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fromName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "toUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "type": {
+          "type": "string",
+          "enum": ["offer", "answer", "ice", "tx_state"]
+        },
+        "payload": {
+          "type": "string",
+          "maxLength": 24000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["channelId", "fromUid", "fromName", "toUid", "type", "payload", "createdAt"]
     }
   },
   "firestore": {
@@ -330,6 +369,12 @@
         "$ref": "#/entities/IntercomListener"
       },
       "description": "Daftar personel yang sedang standby mendengarkan channel Interkom."
+    },
+    "/intercom_channels/{channelId}/rtc_signals/{signalId}": {
+      "schema": {
+        "$ref": "#/entities/IntercomRtcSignal"
+      },
+      "description": "Pesan sinyal sementara WebRTC P2P per channel untuk negosiasi suara langsung tanpa delay."
     }
   }
 }

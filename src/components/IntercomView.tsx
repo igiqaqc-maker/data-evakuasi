@@ -120,6 +120,8 @@ interface IntercomViewProps {
   volume: number;
   playingSpeakersByChannel: Record<string, string>;
   intercomError: string | null;
+  rtcConnectedCount?: number;
+  rtcTotalRemoteCount?: number;
   onSelectChannel: (channelId: string) => void;
   onChangeTalkMode: (mode: IntercomTalkMode) => void;
   onToggleSpeaker: () => void;
@@ -157,6 +159,8 @@ export const IntercomView: React.FC<IntercomViewProps> = ({
   volume,
   playingSpeakersByChannel,
   intercomError,
+  rtcConnectedCount = 0,
+  rtcTotalRemoteCount = 0,
   onSelectChannel,
   onChangeTalkMode,
   onToggleSpeaker,
@@ -532,8 +536,28 @@ export const IntercomView: React.FC<IntercomViewProps> = ({
             {/* Active Channel & Audio Controls */}
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
               <div className="min-w-0">
-                <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                  Channel Aktif (TX &amp; RX Terhubung)
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                    Channel Aktif (TX &amp; RX Terhubung)
+                  </span>
+                  {isOnline && (
+                    <span
+                      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-mono font-bold border ${
+                        rtcConnectedCount > 0
+                          ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                          : 'bg-slate-50 border-slate-200 text-slate-600'
+                      }`}
+                    >
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full ${
+                          rtcConnectedCount > 0 ? 'bg-emerald-500' : 'bg-slate-400'
+                        }`}
+                      />
+                      {rtcConnectedCount > 0
+                        ? `DIRECT P2P · ${rtcConnectedCount}/${Math.max(rtcConnectedCount, rtcTotalRemoteCount)}`
+                        : 'CLOUD'}
+                    </span>
+                  )}
                 </div>
                 <div className="font-display font-extrabold text-lg text-slate-900 truncate">
                   {activeChannel ? `${activeChannel.code} · ${activeChannel.name}` : 'CH 01 · Memuat...'}

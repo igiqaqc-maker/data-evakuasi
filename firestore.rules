@@ -352,6 +352,48 @@ service cloud.firestore {
         && data.lastSeen is timestamp;
     }
 
+    function isValidIntercomRtcSignal(data) {
+      return data.keys().hasAll([
+          'channelId',
+          'fromUid',
+          'fromName',
+          'toUid',
+          'type',
+          'payload',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'channelId',
+          'fromUid',
+          'fromName',
+          'toUid',
+          'type',
+          'payload',
+          'createdAt'
+        ])
+        && data.channelId is string
+        && data.channelId.size() >= 1
+        && data.channelId.size() <= 128
+        && data.channelId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.fromUid is string
+        && data.fromUid.size() >= 1
+        && data.fromUid.size() <= 128
+        && data.fromUid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.fromName is string
+        && data.fromName.size() >= 1
+        && data.fromName.size() <= 120
+        && data.toUid is string
+        && data.toUid.size() >= 1
+        && data.toUid.size() <= 128
+        && data.toUid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.type is string
+        && data.type in ['offer', 'answer', 'ice', 'tx_state']
+        && data.payload is string
+        && data.payload.size() >= 1
+        && data.payload.size() <= 24000
+        && data.createdAt is timestamp;
+    }
+
     match /intercom_channels/{channelId} {
       allow get: if isAuthorizedUser() && isValidId(channelId);
       allow list: if isAuthorizedUser();
@@ -437,6 +479,32 @@ service cloud.firestore {
           && isValidId(channelId)
           && isValidId(userId)
           && (userId == request.auth.uid || isOwner());
+      }
+
+      match /rtc_signals/{signalId} {
+        allow get: if isAuthorizedUser()
+          && isValidId(channelId)
+          && isValidId(signalId)
+          && (existing().toUid == request.auth.uid || existing().fromUid == request.auth.uid || isOwner());
+
+        allow list: if isAuthorizedUser()
+          && isValidId(channelId)
+          && (existing().toUid == request.auth.uid || existing().fromUid == request.auth.uid || isOwner());
+
+        allow create: if isAuthorizedUser()
+          && isValidId(channelId)
+          && isValidId(signalId)
+          && isValidIntercomRtcSignal(incoming())
+          && incoming().channelId == channelId
+          && incoming().fromUid == request.auth.uid
+          && incoming().createdAt == request.time;
+
+        allow update: if false;
+
+        allow delete: if isAuthorizedUser()
+          && isValidId(channelId)
+          && isValidId(signalId)
+          && (existing().toUid == request.auth.uid || existing().fromUid == request.auth.uid || isOwner());
       }
     }
   }

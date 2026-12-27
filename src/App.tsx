@@ -88,6 +88,7 @@ import {
   subscribeIntercomChannels,
 } from './lib/intercomService';
 import {HeadsetPttController} from './lib/headsetPtt';
+import {ChannelRtcManager} from './lib/webrtcIntercom';
 import {setPwaAutoUpdateBusy} from './lib/pwaAutoUpdate';
 import {computeEvacuationSnapshot} from './lib/evacuationEngine';
 import {exportManagementReportExcel, exportManagementReportPdf} from './lib/reports';
@@ -279,8 +280,12 @@ function EvacuationAppContent() {
     {},
   );
   const [intercomError, setIntercomError] = useState<string | null>(null);
+  const [rtcConnectedCount, setRtcConnectedCount] = useState<number>(0);
+  const [rtcSpeakersByUid, setRtcSpeakersByUid] = useState<Record<string, string>>({});
 
   const activeStreamerRef = useRef<ActiveLiveMicStreamer | null>(null);
+  const rtcManagerRef = useRef<ChannelRtcManager | null>(null);
+  const txNeedsFirestoreFallbackRef = useRef<boolean>(true);
   const playersByChannelRef = useRef<Map<string, LiveVoiceStreamPlayer>>(new Map());
   const pendingUlawPacketsRef = useRef<
     Array<{channelId: string; base64: string; senderName: string}>
@@ -297,10 +302,12 @@ function EvacuationAppContent() {
   const speakerEnabledRef = useRef(intercomSpeakerEnabled);
   const rogerBeepRef = useRef(intercomRogerBeep);
   const volumeRef = useRef(intercomVolume);
+  const intercomListenersRef = useRef<IntercomListenerDoc[]>(intercomListeners);
   activeChannelIdRef.current = activeIntercomChannelId;
   speakerEnabledRef.current = intercomSpeakerEnabled;
   rogerBeepRef.current = intercomRogerBeep;
   volumeRef.current = intercomVolume;
+  intercomListenersRef.current = intercomListeners;
 
   const isOwner = Boolean(
     user?.email && user.email.toLowerCase() === OWNER_EMAIL && user.emailVerified,
@@ -945,6 +952,8 @@ function EvacuationAppContent() {
           // Only skip truly stale backlog (>10s behind server clock, immune to phone clock skew)
           if (maxServerMs > 0 && maxServerMs - tx.createdAtMs > 10_000) continue;
           if (tx.senderUid === user.uid || !speakerEnabledRef.current) continue;
+          // Anti-echo: drop Firestore μ-law fallback packets when direct WebRTC P2P is active for this sender
+          if (rtcManagerRef.current?.isPeerReceivingDirectRtc(tx.senderUid)) continue;
 
           if (livePlayer.isUlawMime(tx.mimeType)) {
             const ok = livePlayer.enqueueUlawPacket({
@@ -1024,6 +1033,48 @@ function EvacuationAppContent() {
     };
   }, [isApprovedMember, user, activeIntercomChannelId, isOnline]);
 
+  // 11c. Pre-warmed Hybrid WebRTC P2P Manager (strictly isolated to the selected channel)
+  useEffect(() => {
+    if (!isApprovedMember || !user || !activeIntercomChannelId || !isOnline) {
+      setRtcConnectedCount(0);
+      setRtcSpeakersByUid({});
+      return;
+    }
+
+    const manager = new ChannelRtcManager({
+      channelId: activeIntercomChannelId,
+      user,
+      callbacks: {
+        onStatusChange: ({connectedCount, activeSpeakers}) => {
+          setRtcConnectedCount(connectedCount);
+          setRtcSpeakersByUid(activeSpeakers);
+        },
+      },
+    });
+    manager.setSpeakerEnabled(speakerEnabledRef.current);
+    rtcManagerRef.current = manager;
+    if (intercomListenersRef.current.length > 0) {
+      manager.syncListeners(intercomListenersRef.current);
+    }
+
+    return () => {
+      manager.destroy();
+      if (rtcManagerRef.current === manager) {
+        rtcManagerRef.current = null;
+      }
+      setRtcConnectedCount(0);
+      setRtcSpeakersByUid({});
+    };
+  }, [isApprovedMember, user, activeIntercomChannelId, isOnline]);
+
+  useEffect(() => {
+    rtcManagerRef.current?.syncListeners(intercomListeners);
+  }, [intercomListeners, isApprovedMember, activeIntercomChannelId, isOnline]);
+
+  useEffect(() => {
+    rtcManagerRef.current?.setSpeakerEnabled(intercomSpeakerEnabled);
+  }, [intercomSpeakerEnabled]);
+
   // Immediately stream each 150ms (80ms first burst) live voice chunk to Firestore
   const publishLiveVoiceChunk = useCallback(
     (channelId: string, chunk: LiveVoiceChunk) => {
@@ -1053,6 +1104,11 @@ function EvacuationAppContent() {
     stopCurrentAudioPlayback();
 
     const channelId = activeIntercomChannelId;
+    const remoteCount = intercomListenersRef.current.filter((l) => l.uid !== user.uid).length;
+    const rtcManager = rtcManagerRef.current;
+    txNeedsFirestoreFallbackRef.current =
+      !rtcManager || remoteCount === 0 || rtcManager.getConnectedPeerCount() < remoteCount;
+
     try {
       await unlockRadioAudio();
       setMasterRadioVolume(volumeRef.current);
@@ -1061,11 +1117,14 @@ function EvacuationAppContent() {
         onChunk: (chunk) => {
           publishLiveVoiceChunk(channelId, chunk);
         },
+        shouldEmitChunk: () => txNeedsFirestoreFallbackRef.current,
         onLevel: (lvl) => setMicLevel(lvl),
         onElapsed: (ms) => setTxElapsedMs(ms),
         onAutoStop: () => {
           activeStreamerRef.current = null;
           txChannelRef.current = null;
+          txNeedsFirestoreFallbackRef.current = true;
+          void rtcManagerRef.current?.stopTransmit();
           setIsTransmitting(false);
           setMicLevel(0);
           setTxElapsedMs(0);
@@ -1076,6 +1135,13 @@ function EvacuationAppContent() {
         },
       });
 
+      const micTrack = streamer.getMicTrack();
+      if (micTrack && rtcManagerRef.current) {
+        void rtcManagerRef.current.startTransmit(micTrack).then((res) => {
+          txNeedsFirestoreFallbackRef.current = res.needsFirestoreFallback;
+        });
+      }
+
       activeStreamerRef.current = streamer;
       txChannelRef.current = channelId;
       setIsTransmitting(true);
@@ -1085,6 +1151,8 @@ function EvacuationAppContent() {
       }
       void acquireChannelFloor({channelId, user});
     } catch (err) {
+      void rtcManagerRef.current?.stopTransmit();
+      txNeedsFirestoreFallbackRef.current = true;
       headsetPttControllerRef.current?.setAudioBusy(false);
       void recoverPlaybackAudio();
       const msg =
@@ -1111,6 +1179,8 @@ function EvacuationAppContent() {
 
     activeStreamerRef.current = null;
     txChannelRef.current = null;
+    txNeedsFirestoreFallbackRef.current = true;
+    void rtcManagerRef.current?.stopTransmit();
     setIsTransmitting(false);
     setIsSendingAudio(true);
     setMicLevel(0);
@@ -1138,6 +1208,8 @@ function EvacuationAppContent() {
     const channelId = txChannelRef.current ?? activeIntercomChannelId;
     activeStreamerRef.current = null;
     txChannelRef.current = null;
+    txNeedsFirestoreFallbackRef.current = true;
+    void rtcManagerRef.current?.stopTransmit();
     setIsTransmitting(false);
     setMicLevel(0);
     setTxElapsedMs(0);
@@ -1296,10 +1368,28 @@ function EvacuationAppContent() {
     );
   }, [activeIntercomChannel, user]);
 
+  const activeRtcSpeakerName = useMemo(() => {
+    const names = Object.values(rtcSpeakersByUid);
+    return names.length > 0 ? names[0] : null;
+  }, [rtcSpeakersByUid]);
+
+  const effectivePlayingSpeakersByChannel = useMemo<Record<string, string>>(() => {
+    if (!activeRtcSpeakerName || !activeIntercomChannelId) return playingSpeakersByChannel;
+    return {
+      ...playingSpeakersByChannel,
+      [activeIntercomChannelId]: activeRtcSpeakerName,
+    };
+  }, [playingSpeakersByChannel, activeRtcSpeakerName, activeIntercomChannelId]);
+
+  const rtcTotalRemoteCount = useMemo(
+    () => (user ? intercomListeners.filter((l) => l.uid !== user.uid).length : 0),
+    [intercomListeners, user],
+  );
+
   // Only surface live RX broadcasts from the currently selected channel
   const liveBroadcasts = useMemo<ActiveChannelBroadcast[]>(() => {
     if (!activeIntercomChannel) return [];
-    const activeSpeaker = playingSpeakersByChannel[activeIntercomChannel.id];
+    const activeSpeaker = effectivePlayingSpeakersByChannel[activeIntercomChannel.id];
     if (activeSpeaker) {
       return [
         {
@@ -1328,7 +1418,7 @@ function EvacuationAppContent() {
       ];
     }
     return [];
-  }, [playingSpeakersByChannel, activeIntercomChannel, user]);
+  }, [effectivePlayingSpeakersByChannel, activeIntercomChannel, user]);
 
   const intercomLiveActive = liveBroadcasts.length > 0 || Boolean(activeRemoteSpeakerName);
 
@@ -1338,7 +1428,7 @@ function EvacuationAppContent() {
   }, [isTransmitting, isSendingAudio]);
 
   // Yield silent MediaSession <audio> focus during live RX or TX to fix Pixel audio dropouts
-  const hasActiveRxAudio = Object.keys(playingSpeakersByChannel).length > 0;
+  const hasActiveRxAudio = Object.keys(effectivePlayingSpeakersByChannel).length > 0;
   useEffect(() => {
     headsetPttControllerRef.current?.setAudioBusy(
       isTransmitting || isSendingAudio || hasActiveRxAudio,
@@ -1908,7 +1998,7 @@ function EvacuationAppContent() {
           pttElapsedMs={txElapsedMs}
           pttRemoteSpeakerName={activeRemoteSpeakerName}
           pttPlayingSpeakerName={
-            playingSpeakersByChannel[activeIntercomChannelId] ??
+            effectivePlayingSpeakersByChannel[activeIntercomChannelId] ??
             liveBroadcasts[0]?.speakerName ??
             null
           }
@@ -2000,8 +2090,10 @@ function EvacuationAppContent() {
               rogerBeepEnabled={intercomRogerBeep}
               headsetPttEnabled={headsetPttEnabled}
               volume={intercomVolume}
-              playingSpeakersByChannel={playingSpeakersByChannel}
+              playingSpeakersByChannel={effectivePlayingSpeakersByChannel}
               intercomError={intercomError}
+              rtcConnectedCount={rtcConnectedCount}
+              rtcTotalRemoteCount={rtcTotalRemoteCount}
               onSelectChannel={handleSelectIntercomChannel}
               onChangeTalkMode={handleChangeIntercomTalkMode}
               onToggleSpeaker={handleToggleIntercomSpeaker}
