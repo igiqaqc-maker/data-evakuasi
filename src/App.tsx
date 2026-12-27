@@ -293,9 +293,11 @@ function EvacuationAppContent() {
   const isPlayingAudioRef = useRef(false);
   const seenTxIdsByChannelRef = useRef<Map<string, Set<string>>>(new Map());
   const bootstrappedChannelsRef = useRef<Set<string>>(new Set());
+  const activeChannelIdRef = useRef(activeIntercomChannelId);
   const speakerEnabledRef = useRef(intercomSpeakerEnabled);
   const rogerBeepRef = useRef(intercomRogerBeep);
   const volumeRef = useRef(intercomVolume);
+  activeChannelIdRef.current = activeIntercomChannelId;
   speakerEnabledRef.current = intercomSpeakerEnabled;
   rogerBeepRef.current = intercomRogerBeep;
   volumeRef.current = intercomVolume;
@@ -728,6 +730,11 @@ function EvacuationAppContent() {
     if (!speakerEnabledRef.current || pendingUlawPacketsRef.current.length === 0) return;
     while (pendingUlawPacketsRef.current.length > 0) {
       const next = pendingUlawPacketsRef.current[0];
+      // Discard any packet that does not belong to the currently selected channel
+      if (next.channelId !== activeChannelIdRef.current) {
+        pendingUlawPacketsRef.current.shift();
+        continue;
+      }
       const player = getOrCreateChannelPlayer(next.channelId);
       const played = player.enqueueUlawPacket({
         base64: next.base64,
@@ -876,124 +883,110 @@ function EvacuationAppContent() {
     };
   }, [isApprovedMember, user, isOnline, activeIntercomChannelId, stopCurrentAudioPlayback]);
 
-  // 11a. Listen to ALL Active Intercom Channels Simultaneously (All-RX)
-  const allChannelIdsKey = useMemo(
-    () =>
-      intercomChannels
-        .map((c) => c.id)
-        .sort()
-        .join(','),
-    [intercomChannels],
-  );
-
+  // 11a. Strict Single-Channel RX Subscription (ONLY the selected channel is connected)
   useEffect(() => {
-    if (!isApprovedMember || !user) {
+    if (!isApprovedMember || !user || !activeIntercomChannelId) {
       bootstrappedChannelsRef.current.clear();
       seenTxIdsByChannelRef.current.clear();
+      stopCurrentAudioPlayback();
       return;
     }
 
-    const channelIds = allChannelIdsKey
-      ? allChannelIdsKey.split(',').filter(Boolean)
-      : DEFAULT_INTERCOM_CHANNELS.map((c) => c.id);
+    const channelId = activeIntercomChannelId;
+    // Immediately silence any audio or queued packets from the previously selected channel
+    stopCurrentAudioPlayback();
+    bootstrappedChannelsRef.current.delete(channelId);
+    const seenSet = new Set<string>();
+    seenTxIdsByChannelRef.current.set(channelId, seenSet);
 
-    if (channelIds.length === 0) return;
+    let maxServerMs = 0;
+    const unsub = subscribeChannelTransmissions(
+      channelId,
+      (list, isInitial) => {
+        // Hard isolation guard against stale async callbacks after channel switch
+        if (channelId !== activeChannelIdRef.current) return;
 
-    const unsubs: Array<() => void> = [];
-
-    for (const channelId of channelIds) {
-      bootstrappedChannelsRef.current.delete(channelId);
-      const seenSet = new Set<string>();
-      seenTxIdsByChannelRef.current.set(channelId, seenSet);
-
-      let maxServerMs = 0;
-      const unsub = subscribeChannelTransmissions(
-        channelId,
-        (list, isInitial) => {
-          if (isInitial || !bootstrappedChannelsRef.current.has(channelId)) {
-            // Skip historical entries & anchor server clock baseline (immune to device clock skew)
-            for (const tx of list) {
-              seenSet.add(tx.id);
-              if (tx.createdAtMs > maxServerMs) maxServerMs = tx.createdAtMs;
-            }
-            bootstrappedChannelsRef.current.add(channelId);
-            return;
-          }
-
+        if (isInitial || !bootstrappedChannelsRef.current.has(channelId)) {
+          // Skip historical entries & anchor server clock baseline (immune to device clock skew)
           for (const tx of list) {
+            seenSet.add(tx.id);
             if (tx.createdAtMs > maxServerMs) maxServerMs = tx.createdAtMs;
           }
+          bootstrappedChannelsRef.current.add(channelId);
+          return;
+        }
 
-          const freshIncoming = list
-            .filter((tx) => !seenSet.has(tx.id))
-            .sort((a, b) => {
-              // Preserve exact sequence order inside the same stream even when timestamps tie
-              const aPrefix = a.id.slice(0, a.id.lastIndexOf('_'));
-              const bPrefix = b.id.slice(0, b.id.lastIndexOf('_'));
-              if (aPrefix && aPrefix === bPrefix) {
-                return a.id.localeCompare(b.id);
-              }
-              if (a.createdAtMs !== b.createdAtMs) return a.createdAtMs - b.createdAtMs;
+        for (const tx of list) {
+          if (tx.createdAtMs > maxServerMs) maxServerMs = tx.createdAtMs;
+        }
+
+        const freshIncoming = list
+          .filter((tx) => !seenSet.has(tx.id) && tx.channelId === channelId)
+          .sort((a, b) => {
+            // Preserve exact sequence order inside the same stream even when timestamps tie
+            const aPrefix = a.id.slice(0, a.id.lastIndexOf('_'));
+            const bPrefix = b.id.slice(0, b.id.lastIndexOf('_'));
+            if (aPrefix && aPrefix === bPrefix) {
               return a.id.localeCompare(b.id);
-            });
-
-          const livePlayer = getOrCreateChannelPlayer(channelId);
-
-          for (const tx of freshIncoming) {
-            seenSet.add(tx.id);
-            // Bound memory for long multi-hour sessions
-            if (seenSet.size > 400) {
-              const oldest = seenSet.values().next().value;
-              if (oldest) seenSet.delete(oldest);
             }
-            // Only skip truly stale backlog (>10s behind server clock, immune to phone clock skew)
-            if (maxServerMs > 0 && maxServerMs - tx.createdAtMs > 10_000) continue;
-            if (tx.senderUid === user.uid || !speakerEnabledRef.current) continue;
+            if (a.createdAtMs !== b.createdAtMs) return a.createdAtMs - b.createdAtMs;
+            return a.id.localeCompare(b.id);
+          });
 
-            if (livePlayer.isUlawMime(tx.mimeType)) {
-              const ok = livePlayer.enqueueUlawPacket({
+        const livePlayer = getOrCreateChannelPlayer(channelId);
+
+        for (const tx of freshIncoming) {
+          seenSet.add(tx.id);
+          // Bound memory for long multi-hour sessions
+          if (seenSet.size > 400) {
+            const oldest = seenSet.values().next().value;
+            if (oldest) seenSet.delete(oldest);
+          }
+          // Only skip truly stale backlog (>10s behind server clock, immune to phone clock skew)
+          if (maxServerMs > 0 && maxServerMs - tx.createdAtMs > 10_000) continue;
+          if (tx.senderUid === user.uid || !speakerEnabledRef.current) continue;
+
+          if (livePlayer.isUlawMime(tx.mimeType)) {
+            const ok = livePlayer.enqueueUlawPacket({
+              base64: tx.audioBase64,
+              senderName: tx.senderName,
+            });
+            if (!ok) {
+              pendingUlawPacketsRef.current.push({
+                channelId,
                 base64: tx.audioBase64,
                 senderName: tx.senderName,
               });
-              if (!ok) {
-                pendingUlawPacketsRef.current.push({
-                  channelId,
-                  base64: tx.audioBase64,
-                  senderName: tx.senderName,
-                });
-                // Keep latest 10 buffered live packets across channels until AudioContext resumes
-                if (pendingUlawPacketsRef.current.length > 10) {
-                  pendingUlawPacketsRef.current.shift();
-                }
+              // Keep latest 10 buffered live packets for the selected channel until AudioContext resumes
+              if (pendingUlawPacketsRef.current.length > 10) {
+                pendingUlawPacketsRef.current.shift();
               }
-            } else {
-              playbackQueueRef.current.push({channelId, tx});
             }
+          } else {
+            playbackQueueRef.current.push({channelId, tx});
           }
+        }
 
-          if (playbackQueueRef.current.length > 0 && speakerEnabledRef.current) {
-            void drainPlaybackQueue();
-          }
-        },
-        () => {
-          // Logged by handleFirestoreError
-        },
-      );
-
-      unsubs.push(unsub);
-    }
+        if (playbackQueueRef.current.length > 0 && speakerEnabledRef.current) {
+          void drainPlaybackQueue();
+        }
+      },
+      () => {
+        // Logged by handleFirestoreError
+      },
+    );
 
     return () => {
-      for (const unsub of unsubs) {
-        unsub();
-      }
+      unsub();
+      stopCurrentAudioPlayback();
     };
   }, [
     isApprovedMember,
     user,
-    allChannelIdsKey,
+    activeIntercomChannelId,
     drainPlaybackQueue,
     getOrCreateChannelPlayer,
+    stopCurrentAudioPlayback,
   ]);
 
   // 11b. Active TX Channel Standby Presence Subscription & Heartbeat
@@ -1158,17 +1151,23 @@ function EvacuationAppContent() {
     });
   }, [activeIntercomChannelId, flushPendingUlawPackets]);
 
-  const handleSelectIntercomChannel = useCallback((channelId: string) => {
-    if (activeStreamerRef.current) return;
-    setActiveIntercomChannelId(channelId);
-    setIntercomError(null);
-    void unlockRadioAudio();
-    try {
-      window.localStorage.setItem(INTERCOM_CHANNEL_KEY, channelId);
-    } catch {
-      // Ignore
-    }
-  }, []);
+  const handleSelectIntercomChannel = useCallback(
+    (channelId: string) => {
+      if (activeStreamerRef.current) return;
+      if (channelId !== activeChannelIdRef.current) {
+        stopCurrentAudioPlayback();
+      }
+      setActiveIntercomChannelId(channelId);
+      setIntercomError(null);
+      void unlockRadioAudio();
+      try {
+        window.localStorage.setItem(INTERCOM_CHANNEL_KEY, channelId);
+      } catch {
+        // Ignore
+      }
+    },
+    [stopCurrentAudioPlayback],
+  );
 
   const handleChangeIntercomTalkMode = useCallback((mode: IntercomTalkMode) => {
     setIntercomTalkMode(mode);
@@ -1297,32 +1296,39 @@ function EvacuationAppContent() {
     );
   }, [activeIntercomChannel, user]);
 
+  // Only surface live RX broadcasts from the currently selected channel
   const liveBroadcasts = useMemo<ActiveChannelBroadcast[]>(() => {
-    const byId = new Map<string, ActiveChannelBroadcast>();
-    for (const [channelId, speakerName] of Object.entries(playingSpeakersByChannel)) {
-      const ch = intercomChannels.find((c) => c.id === channelId);
-      byId.set(channelId, {
-        channelId,
-        channelCode: ch?.code ?? 'CH',
-        channelName: ch?.name ?? 'Interkom',
-        speakerName,
-      });
+    if (!activeIntercomChannel) return [];
+    const activeSpeaker = playingSpeakersByChannel[activeIntercomChannel.id];
+    if (activeSpeaker) {
+      return [
+        {
+          channelId: activeIntercomChannel.id,
+          channelCode: activeIntercomChannel.code,
+          channelName: activeIntercomChannel.name,
+          speakerName: activeSpeaker,
+        },
+      ];
     }
-    if (user) {
-      for (const ch of intercomChannels) {
-        if (byId.has(ch.id)) continue;
-        if (isChannelSpeakerActive(ch) && ch.activeSpeakerUid !== user.uid) {
-          byId.set(ch.id, {
-            channelId: ch.id,
-            channelCode: ch.code,
-            channelName: ch.name,
-            speakerName: ch.activeSpeakerName ?? ch.activeSpeakerEmail ?? 'Anggota',
-          });
-        }
-      }
+    if (
+      user &&
+      isChannelSpeakerActive(activeIntercomChannel) &&
+      activeIntercomChannel.activeSpeakerUid !== user.uid
+    ) {
+      return [
+        {
+          channelId: activeIntercomChannel.id,
+          channelCode: activeIntercomChannel.code,
+          channelName: activeIntercomChannel.name,
+          speakerName:
+            activeIntercomChannel.activeSpeakerName ??
+            activeIntercomChannel.activeSpeakerEmail ??
+            'Anggota',
+        },
+      ];
     }
-    return Array.from(byId.values());
-  }, [playingSpeakersByChannel, intercomChannels, user]);
+    return [];
+  }, [playingSpeakersByChannel, activeIntercomChannel, user]);
 
   const intercomLiveActive = liveBroadcasts.length > 0 || Boolean(activeRemoteSpeakerName);
 

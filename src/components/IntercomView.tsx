@@ -190,11 +190,6 @@ export const IntercomView: React.FC<IntercomViewProps> = ({
   const activeChannelLiveSpeaker =
     (activeChannel ? playingSpeakersByChannel[activeChannel.id] : null) ?? remoteSpeakerName;
 
-  const anyLiveBroadcast = Object.entries(playingSpeakersByChannel)[0] ?? null;
-  const anyLiveChannelDoc = anyLiveBroadcast
-    ? channels.find((c) => c.id === anyLiveBroadcast[0]) ?? null
-    : null;
-
   // All approved users can ALWAYS transmit on any active channel without being locked out
   const canStartTx = isOnline && !isSendingAudio;
 
@@ -283,7 +278,7 @@ export const IntercomView: React.FC<IntercomViewProps> = ({
                 Interkom Handy Talky
               </h1>
               <p className="text-xs text-blue-100 mt-0.5">
-                Semua channel aktif terdengar otomatis di loudspeaker booster (hingga 300%) &amp; semua anggota bebas bicara kapan saja.
+                Komunikasi suara hanya terhubung sesuai channel yang dipilih (TX &amp; RX terpisah) dengan loudspeaker booster hingga 300%.
               </p>
             </div>
           </div>
@@ -295,7 +290,7 @@ export const IntercomView: React.FC<IntercomViewProps> = ({
                   ? 'bg-amber-500'
                   : isTransmitting
                     ? 'bg-red-600 animate-pulse'
-                    : anyLiveBroadcast || activeChannelLiveSpeaker
+                    : activeChannelLiveSpeaker
                       ? 'bg-emerald-600 animate-pulse'
                       : 'bg-slate-400'
               }`}
@@ -305,9 +300,9 @@ export const IntercomView: React.FC<IntercomViewProps> = ({
                 ? 'OFFLINE'
                 : isTransmitting
                   ? 'TX LIVE'
-                  : anyLiveBroadcast || activeChannelLiveSpeaker
-                    ? 'RX ALL CH'
-                    : 'MONITOR ALL'}
+                  : activeChannelLiveSpeaker
+                    ? `RX ${activeChannel?.code ?? 'CH'}`
+                    : activeChannel?.code ?? 'STANDBY'}
             </span>
           </div>
         </div>
@@ -347,10 +342,10 @@ export const IntercomView: React.FC<IntercomViewProps> = ({
             <div className="flex items-center justify-between gap-2">
               <div>
                 <h2 className="font-display font-bold text-sm text-slate-900">
-                  Daftar Channel Radio (All-RX)
+                  Daftar Channel Radio
                 </h2>
                 <p className="text-[11px] text-slate-500">
-                  Semua channel otomatis dimonitor. Pilih channel untuk tujuan bicara (TX).
+                  Anda hanya mendengar dan berbicara di channel yang sedang dipilih.
                 </p>
               </div>
               {isOwner && (
@@ -420,17 +415,15 @@ export const IntercomView: React.FC<IntercomViewProps> = ({
               ) : (
                 channels.map((ch) => {
                   const selected = ch.id === activeChannelId;
-                  const chRxSpeaker = playingSpeakersByChannel[ch.id] ?? null;
-                  const chSpeaking = Boolean(chRxSpeaker) || isChannelSpeakerActive(ch);
+                  const chRxSpeaker = selected ? playingSpeakersByChannel[ch.id] ?? null : null;
+                  const chSpeaking = Boolean(chRxSpeaker) || (selected && Boolean(remoteSpeakerName));
                   return (
                     <div
                       key={ch.id}
                       className={`flex items-center justify-between gap-2 p-2.5 rounded-xl border transition-colors ${
                         selected
                           ? 'bg-[#0B1F4D] border-[#0B1F4D] text-white'
-                          : chSpeaking
-                            ? 'bg-emerald-50 border-emerald-300 text-slate-900'
-                            : 'bg-white border-slate-200 text-slate-900 hover:bg-slate-50'
+                          : 'bg-white border-slate-200 text-slate-900 hover:bg-slate-50'
                       }`}
                     >
                       <button
@@ -443,9 +436,7 @@ export const IntercomView: React.FC<IntercomViewProps> = ({
                           className={`px-2 py-1 rounded-md text-[11px] font-mono font-bold shrink-0 ${
                             selected
                               ? 'bg-white/20 text-white'
-                              : chSpeaking
-                                ? 'bg-emerald-600 text-white'
-                                : 'bg-slate-100 text-slate-800 border border-slate-200'
+                              : 'bg-slate-100 text-slate-800 border border-slate-200'
                           }`}
                         >
                           {ch.code}
@@ -453,27 +444,21 @@ export const IntercomView: React.FC<IntercomViewProps> = ({
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-1.5">
                             <span className="text-xs font-bold truncate">{ch.name}</span>
-                            {chSpeaking && (
+                            {selected && chSpeaking && (
                               <span
-                                className={`w-2 h-2 rounded-full shrink-0 animate-pulse ${
-                                  selected ? 'bg-emerald-300' : 'bg-emerald-600'
-                                }`}
-                                title="Channel sedang aktif"
+                                className="w-2 h-2 rounded-full shrink-0 animate-pulse bg-emerald-300"
+                                title="Sedang menerima suara di channel ini"
                               />
                             )}
                           </div>
                           <p
                             className={`text-[11px] truncate ${
-                              selected
-                                ? 'text-blue-100'
-                                : chSpeaking
-                                  ? 'text-emerald-800 font-semibold'
-                                  : 'text-slate-500'
+                              selected ? 'text-blue-100' : 'text-slate-500'
                             }`}
                           >
                             {chRxSpeaker
                               ? `RX LIVE: ${chRxSpeaker}`
-                              : ch.description || (selected ? 'Channel TX aktif' : 'Dimonitor otomatis')}
+                              : ch.description || (selected ? 'Terhubung (TX & RX)' : 'Pilih untuk terhubung')}
                           </p>
                         </div>
                       </button>
@@ -548,7 +533,7 @@ export const IntercomView: React.FC<IntercomViewProps> = ({
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
               <div className="min-w-0">
                 <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                  Channel Bicara (TX) · Semua Channel Terdengar
+                  Channel Aktif (TX &amp; RX Terhubung)
                 </div>
                 <div className="font-display font-extrabold text-lg text-slate-900 truncate">
                   {activeChannel ? `${activeChannel.code} · ${activeChannel.name}` : 'CH 01 · Memuat...'}
@@ -683,7 +668,7 @@ export const IntercomView: React.FC<IntercomViewProps> = ({
               className={`rounded-xl border px-4 py-3 text-center text-xs font-bold ${
                 isTransmitting
                   ? 'bg-red-50 border-red-300 text-red-800'
-                  : activeChannelLiveSpeaker || anyLiveBroadcast
+                  : activeChannelLiveSpeaker
                     ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
                     : !isOnline
                       ? 'bg-amber-50 border-amber-200 text-amber-900'
@@ -699,11 +684,7 @@ export const IntercomView: React.FC<IntercomViewProps> = ({
                 <span>Menutup transmisi &amp; mengirim Roger Beep...</span>
               ) : activeChannelLiveSpeaker ? (
                 <span>
-                  MENERIMA (RX) {activeChannel?.code} — {activeChannelLiveSpeaker} berbicara (Anda tetap bisa langsung bicara)
-                </span>
-              ) : anyLiveBroadcast && anyLiveChannelDoc ? (
-                <span>
-                  MENERIMA (RX) {anyLiveChannelDoc.code} — {anyLiveBroadcast[1]} berbicara (Anda tetap bisa bicara di {activeChannel?.code})
+                  MENERIMA (RX) {activeChannel?.code} — {activeChannelLiveSpeaker} berbicara
                 </span>
               ) : !isOnline ? (
                 <span>Offline — gunakan Handy Talky (RF) fisik untuk bicara tanpa internet</span>
