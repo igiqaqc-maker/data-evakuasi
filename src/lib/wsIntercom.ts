@@ -146,7 +146,7 @@ export class WsIntercomClient {
       this.callbacks.onConnectionState?.('offline');
       return;
     }
-    const delays = [200, 400, 800, 1500, 2500];
+    const delays = [250, 600, 1500, 4000, 8000, 15000];
     const delay = delays[Math.min(this.reconnectAttempt, delays.length - 1)];
     this.reconnectAttempt++;
     this.callbacks.onConnectionState?.('reconnecting');

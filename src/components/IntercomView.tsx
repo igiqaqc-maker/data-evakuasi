@@ -546,27 +546,19 @@ export const IntercomView: React.FC<IntercomViewProps> = ({
                       className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-mono font-bold border ${
                         wsConnectionState === 'connected'
                           ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
-                          : wsConnectionState === 'connecting' || wsConnectionState === 'reconnecting'
-                            ? 'bg-amber-50 border-amber-200 text-amber-700'
-                            : 'bg-slate-50 border-slate-200 text-slate-600'
+                          : 'bg-blue-50 border-blue-200 text-blue-700'
                       }`}
                     >
                       <span
                         className={`w-1.5 h-1.5 rounded-full ${
-                          wsConnectionState === 'connected'
-                            ? 'bg-emerald-500'
-                            : wsConnectionState === 'connecting' || wsConnectionState === 'reconnecting'
-                              ? 'bg-amber-500 animate-pulse'
-                              : 'bg-slate-400'
+                          wsConnectionState === 'connected' ? 'bg-emerald-500' : 'bg-blue-500'
                         }`}
                       />
                       {wsConnectionState === 'connected'
                         ? wsLatencyMs !== null
                           ? `LIVE WS · ${wsLatencyMs} ms`
                           : 'LIVE WS'
-                        : wsConnectionState === 'connecting' || wsConnectionState === 'reconnecting'
-                          ? 'MENGHUBUNGKAN...'
-                          : 'TERPUTUS'}
+                        : 'CLOUD FAST'}
                     </span>
                   )}
                 </div>

@@ -72,6 +72,11 @@ import {
   createCustomIntercomChannel,
   deleteCustomIntercomChannel,
   ensureDefaultIntercomChannels,
+  heartbeatChannelListener,
+  removeChannelListener,
+  sendIntercomTransmission,
+  subscribeChannelListeners,
+  subscribeChannelTransmissions,
   subscribeIntercomChannels,
 } from './lib/intercomService';
 import {HeadsetPttController} from './lib/headsetPtt';
@@ -105,6 +110,33 @@ const INTERCOM_ROGER_KEY = 'data-evakuasi-intercom-roger';
 const INTERCOM_HEADSET_KEY = 'data-evakuasi-intercom-headset';
 const INTERCOM_MODE_KEY = 'data-evakuasi-intercom-mode';
 const INTERCOM_VOLUME_KEY = 'data-evakuasi-intercom-volume';
+
+function uint8ToBase64Fast(bytes: Uint8Array): string {
+  let binary = '';
+  const step = 0x8000;
+  for (let i = 0; i < bytes.length; i += step) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + step));
+  }
+  return btoa(binary);
+}
+
+function base64ToUint8Fast(base64: string): Uint8Array {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function senderUidToSlot(uid: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < uid.length; i++) {
+    h ^= uid.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return 10000 + (Math.abs(h) % 50000);
+}
 
 function readStoredString(key: string, fallback: string): string {
   try {
@@ -277,6 +309,11 @@ function EvacuationAppContent() {
   const streamPlayerRef = useRef<MultiSpeakerStreamPlayer | null>(null);
   const headsetPttControllerRef = useRef<HeadsetPttController | null>(null);
   const txStartingRef = useRef(false);
+  const cloudTxPendingBytesRef = useRef<number[]>([]);
+  const cloudTxInFlightRef = useRef(false);
+  const cloudTxSeqRef = useRef(0);
+  const cloudTxStreamIdRef = useRef('');
+  const cloudTxLastFlushRef = useRef(0);
   const activeChannelIdRef = useRef(activeIntercomChannelId);
   const speakerEnabledRef = useRef(intercomSpeakerEnabled);
   const rogerBeepRef = useRef(intercomRogerBeep);
@@ -818,12 +855,14 @@ function EvacuationAppContent() {
     wsClientRef.current?.switchChannel(activeIntercomChannelId);
   }, [activeIntercomChannelId, stopCurrentAudioPlayback]);
 
-  // Mirror real-time WS room peers into the existing channel listener UI list (zero Firestore heartbeat writes)
+  // 11b. Mirror real-time WS room peers into listener list when WS is connected;
+  // automatically fall back to Firestore presence + single-channel μ-law RX ONLY when WS is unavailable.
   useEffect(() => {
     if (!user) {
       setIntercomListeners([]);
       return;
     }
+    if (wsState !== 'connected') return;
     const selfName = user.displayName?.trim() || (user.email?.split('@')[0] ?? 'Anda');
     const selfDoc: IntercomListenerDoc = {
       id: user.uid,
@@ -840,20 +879,151 @@ function EvacuationAppContent() {
       lastSeenMs: Date.now(),
     }));
     setIntercomListeners([selfDoc, ...remoteDocs]);
-  }, [user, wsPeers]);
+  }, [user, wsPeers, wsState]);
+
+  useEffect(() => {
+    if (!isApprovedMember || !user || !activeIntercomChannelId || wsState === 'connected') {
+      return;
+    }
+
+    const channelId = activeIntercomChannelId;
+    const seenIds = new Set<string>();
+    let bootstrapped = false;
+    let maxServerMs = 0;
+
+    const unsubTx = subscribeChannelTransmissions(
+      channelId,
+      (list, isInitial) => {
+        if (channelId !== activeChannelIdRef.current) return;
+        if (wsClientRef.current?.isConnected()) return;
+
+        if (isInitial || !bootstrapped) {
+          for (const tx of list) {
+            seenIds.add(tx.id);
+            if (tx.createdAtMs > maxServerMs) maxServerMs = tx.createdAtMs;
+          }
+          bootstrapped = true;
+          return;
+        }
+
+        for (const tx of list) {
+          if (tx.createdAtMs > maxServerMs) maxServerMs = tx.createdAtMs;
+        }
+
+        const fresh = list
+          .filter((tx) => !seenIds.has(tx.id) && tx.channelId === channelId)
+          .sort((a, b) => a.id.localeCompare(b.id));
+
+        const player = getOrCreateChannelPlayer();
+        for (const tx of fresh) {
+          seenIds.add(tx.id);
+          if (seenIds.size > 300) {
+            const oldest = seenIds.values().next().value;
+            if (oldest) seenIds.delete(oldest);
+          }
+          if (tx.senderUid === user.uid || !speakerEnabledRef.current) continue;
+          // Drop stale packets (>1.8s behind server clock) so fallback never builds lag
+          if (maxServerMs > 0 && maxServerMs - tx.createdAtMs > 1800) continue;
+          if (!tx.mimeType.toLowerCase().includes('ulaw')) continue;
+          try {
+            const ulawBytes = base64ToUint8Fast(tx.audioBase64);
+            player.enqueueRawUlawFrame({
+              slot: senderUidToSlot(tx.senderUid),
+              ulawBytes,
+              senderName: tx.senderName,
+            });
+          } catch {
+            // Skip malformed packet
+          }
+        }
+      },
+      () => {
+        // Non-fatal fallback listener error
+      },
+    );
+
+    const unsubListeners = subscribeChannelListeners(
+      channelId,
+      (list) => {
+        if (wsClientRef.current?.isConnected()) return;
+        setIntercomListeners(list);
+      },
+      () => {},
+    );
+
+    if (isOnline) {
+      void heartbeatChannelListener({channelId, user});
+    }
+    const hb = window.setInterval(() => {
+      if (navigator.onLine && !wsClientRef.current?.isConnected()) {
+        void heartbeatChannelListener({channelId, user});
+      }
+    }, 25_000);
+
+    return () => {
+      unsubTx();
+      unsubListeners();
+      window.clearInterval(hb);
+      void removeChannelListener({channelId, uid: user.uid});
+    };
+  }, [isApprovedMember, user, activeIntercomChannelId, wsState, isOnline, getOrCreateChannelPlayer]);
+
+  // Single-flight coalesced cloud TX flush: max 1 Firestore write in flight so lag NEVER builds up
+  const flushCloudFallbackTx = useCallback(
+    (channelId: string, force = false) => {
+      if (!user || cloudTxInFlightRef.current) return;
+      const pending = cloudTxPendingBytesRef.current;
+      const isFirstBurst = cloudTxSeqRef.current === 0;
+      const minBytes = isFirstBurst ? 640 : 1280; // 80ms first burst, 160ms steady state
+      if (!force && pending.length < minBytes) return;
+      if (pending.length < 160) return;
+
+      // Hard cap: keep only the freshest 320ms (2560B) if network briefly stalled
+      if (pending.length > 2560) {
+        pending.splice(0, pending.length - 2560);
+      }
+
+      const sliceLen = Math.min(pending.length, 2560);
+      const raw = new Uint8Array(pending.splice(0, sliceLen));
+      const base64 = uint8ToBase64Fast(raw);
+      const seq = cloudTxSeqRef.current++;
+      const durationMs = Math.max(100, Math.round((raw.length / 8000) * 1000));
+      const customTxId = `tx_${cloudTxStreamIdRef.current}_${String(seq).padStart(4, '0')}`;
+
+      cloudTxInFlightRef.current = true;
+      cloudTxLastFlushRef.current = Date.now();
+      void sendIntercomTransmission({
+        channelId,
+        user,
+        mimeType: 'audio/ulaw;rate=8000',
+        audioBase64: base64,
+        durationMs,
+        customTxId,
+      })
+        .catch(() => {
+          // Non-fatal transient cloud fallback error
+        })
+        .finally(() => {
+          cloudTxInFlightRef.current = false;
+          if (cloudTxPendingBytesRef.current.length >= 1280 && activeStreamerRef.current) {
+            flushCloudFallbackTx(channelId, false);
+          }
+        });
+    },
+    [user],
+  );
 
   const handleStartIntercomTransmit = useCallback(async () => {
     if (!user || !isOnline || activeStreamerRef.current || txStartingRef.current) return;
-    if (!wsClientRef.current?.isConnected()) {
-      const msg = 'Server suara real-time sedang menghubungkan ulang. Coba sebentar lagi.';
-      setIntercomError(msg);
-      showToast('info', msg);
-      return;
-    }
 
     txStartingRef.current = true;
     setIntercomError(null);
     headsetPttControllerRef.current?.setAudioBusy(true);
+    const channelId = activeChannelIdRef.current;
+    cloudTxPendingBytesRef.current = [];
+    cloudTxInFlightRef.current = false;
+    cloudTxSeqRef.current = 0;
+    cloudTxStreamIdRef.current = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`;
 
     try {
       await unlockRadioAudio();
@@ -861,12 +1031,26 @@ function EvacuationAppContent() {
 
       const streamer = await startBinaryMicStream({
         onFrame: (frame) => {
-          wsClientRef.current?.sendAudioFrame(frame.seq, frame.ulawBytes);
+          // Primary zero-delay binary WebSocket relay
+          if (wsClientRef.current?.sendAudioFrame(frame.seq, frame.ulawBytes)) {
+            cloudTxPendingBytesRef.current.length = 0;
+            return;
+          }
+          // Automatic non-blocking single-flight cloud fallback (only when WS is unavailable)
+          const buf = cloudTxPendingBytesRef.current;
+          for (let i = 0; i < frame.ulawBytes.length; i++) {
+            buf.push(frame.ulawBytes[i]);
+          }
+          if (buf.length > 3200) {
+            buf.splice(0, buf.length - 2560);
+          }
+          flushCloudFallbackTx(channelId, false);
         },
         onLevel: (lvl) => setMicLevel(lvl),
         onElapsed: (ms) => setTxElapsedMs(ms),
         onAutoStop: () => {
           activeStreamerRef.current = null;
+          flushCloudFallbackTx(channelId, true);
           wsClientRef.current?.setTxActive(false);
           setIsTransmitting(false);
           setMicLevel(0);
@@ -886,6 +1070,7 @@ function EvacuationAppContent() {
       }
     } catch (err) {
       wsClientRef.current?.setTxActive(false);
+      cloudTxPendingBytesRef.current.length = 0;
       headsetPttControllerRef.current?.setAudioBusy(false);
       void recoverPlaybackAudio();
       const msg =
@@ -896,13 +1081,16 @@ function EvacuationAppContent() {
     } finally {
       txStartingRef.current = false;
     }
-  }, [user, isOnline, showToast]);
+  }, [user, isOnline, flushCloudFallbackTx, showToast]);
 
   const handleStopIntercomTransmitAndSend = useCallback(async () => {
     const streamer = activeStreamerRef.current;
     if (!streamer) return;
 
     activeStreamerRef.current = null;
+    if (!wsClientRef.current?.isConnected()) {
+      flushCloudFallbackTx(activeChannelIdRef.current, true);
+    }
     wsClientRef.current?.setTxActive(false);
     setIsTransmitting(false);
     setIsSendingAudio(false);
@@ -915,15 +1103,17 @@ function EvacuationAppContent() {
         playRogerBeep(volumeRef.current);
       }
     } finally {
+      cloudTxPendingBytesRef.current.length = 0;
       void recoverPlaybackAudio().then((ok) => {
         if (ok) setMasterRadioVolume(volumeRef.current);
       });
     }
-  }, []);
+  }, [flushCloudFallbackTx]);
 
   const handleCancelIntercomTransmit = useCallback(() => {
     const streamer = activeStreamerRef.current;
     activeStreamerRef.current = null;
+    cloudTxPendingBytesRef.current.length = 0;
     wsClientRef.current?.setTxActive(false);
     setIsTransmitting(false);
     setMicLevel(0);

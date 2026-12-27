@@ -28,7 +28,7 @@ interface ClientInfo {
   channelId: string;
   speaking: boolean;
   lastAudioAt: number;
-  isAlive: boolean;
+  lastSeenAt: number;
   frameWindowStart: number;
   frameCount: number;
 }
@@ -44,6 +44,7 @@ const MAX_FRAMES_PER_SECOND = 160;
 const STALE_SPEAKING_MS = 2200;
 const AUTH_TIMEOUT_MS = 10_000;
 const HEARTBEAT_INTERVAL_MS = 15_000;
+const CLIENT_IDLE_TIMEOUT_MS = 45_000;
 const CHANNEL_ID_RE = /^[a-zA-Z0-9_-]{1,100}$/;
 
 const CONFIG_PATH = path.resolve(process.cwd(), 'firebase-applet-config.json');
@@ -442,10 +443,11 @@ async function bootstrap(): Promise<void> {
     }, AUTH_TIMEOUT_MS);
 
     ws.on('pong', () => {
-      if (client) client.isAlive = true;
+      if (client) client.lastSeenAt = Date.now();
     });
 
     ws.on('message', (data: Buffer | ArrayBuffer | Buffer[], isBinary: boolean) => {
+      if (client) client.lastSeenAt = Date.now();
       if (isBinary) {
         const buf = Buffer.isBuffer(data)
           ? data
@@ -478,6 +480,7 @@ async function bootstrap(): Promise<void> {
         if (client.frameCount > MAX_FRAMES_PER_SECOND) return;
 
         client.lastAudioAt = now;
+        client.lastSeenAt = now;
         if (!client.speaking) {
           client.speaking = true;
           broadcastJson(
@@ -556,7 +559,7 @@ async function bootstrap(): Promise<void> {
               channelId: '',
               speaking: false,
               lastAudioAt: 0,
-              isAlive: true,
+              lastSeenAt: Date.now(),
               frameWindowStart: Date.now(),
               frameCount: 0,
             };
@@ -626,16 +629,16 @@ async function bootstrap(): Promise<void> {
     });
   });
 
-  // Reap dead mobile connections cleanly
+  // Reap dead mobile connections cleanly (accepts app-level binary pings, audio, JSON, or WS pong)
   const heartbeatInterval = setInterval(() => {
+    const now = Date.now();
     for (const [ws, client] of clients) {
-      if (!client.isAlive) {
+      if (now - client.lastSeenAt > CLIENT_IDLE_TIMEOUT_MS) {
         leaveCurrentRoom(client);
         clients.delete(ws);
         ws.terminate();
         continue;
       }
-      client.isAlive = false;
       try {
         ws.ping();
       } catch {
