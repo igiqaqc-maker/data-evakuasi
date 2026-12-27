@@ -1,141 +1,98 @@
-import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import React, {useCallback, useRef, useState} from 'react';
 import {
-  Bell,
-  BellOff,
-  Headphones,
-  Lock,
+  Radio,
   Mic,
   MicOff,
-  Plus,
-  Radio,
-  Send,
-  Square,
-  Trash2,
-  Users,
+  Lock,
   Volume2,
   VolumeX,
+  Headphones,
+  Bell,
+  BellOff,
+  Plus,
+  Trash2,
+  Users,
   WifiOff,
+  AlertTriangle,
   X,
 } from 'lucide-react';
-import {
-  IntercomChannelDoc,
-  IntercomListenerDoc,
-} from '../types/evacuation';
-import {MAX_TX_DURATION_MS} from '../lib/intercomAudio';
+import {IntercomChannelDoc, IntercomListenerDoc} from '../types/evacuation';
 import {isChannelSpeakerActive} from '../lib/intercomService';
+import {MAX_VOLUME_BOOST} from '../lib/intercomAudio';
 
 export type IntercomTalkMode = 'ptt' | 'lock';
 
-function formatTimerMs(ms: number): string {
-  const totalSec = Math.max(0, Math.floor(ms / 1000));
-  const mins = Math.floor(totalSec / 60);
-  const secs = totalSec % 60;
-  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+export interface ActiveChannelBroadcast {
+  channelId: string;
+  channelCode: string;
+  channelName: string;
+  speakerName: string;
+}
+
+function formatTxTimer(ms: number): string {
+  const sec = Math.max(0, Math.floor(ms / 1000));
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
 interface IncomingIntercomBannerProps {
-  activeChannel: IntercomChannelDoc | null;
-  remoteSpeakerName: string | null;
-  playingSpeakerName: string | null;
+  liveBroadcasts: ActiveChannelBroadcast[];
   speakerEnabled: boolean;
-  audioNeedsUnlock: boolean;
   isOnIntercomTab: boolean;
-  onUnlockAudio: () => void;
-  onToggleSpeaker: () => void;
+  activeChannelId: string;
+  onSelectChannel: (channelId: string) => void;
   onOpenIntercomTab: () => void;
 }
 
 export const IncomingIntercomBanner: React.FC<IncomingIntercomBannerProps> = ({
-  activeChannel,
-  remoteSpeakerName,
-  playingSpeakerName,
+  liveBroadcasts,
   speakerEnabled,
-  audioNeedsUnlock,
   isOnIntercomTab,
-  onUnlockAudio,
-  onToggleSpeaker,
+  activeChannelId,
+  onSelectChannel,
   onOpenIntercomTab,
 }) => {
-  const hasLiveSignal = Boolean(remoteSpeakerName || playingSpeakerName);
-  if (!hasLiveSignal && !audioNeedsUnlock) return null;
+  if (!speakerEnabled || liveBroadcasts.length === 0) return null;
 
-  const speakerLabel = playingSpeakerName ?? remoteSpeakerName ?? 'Anggota';
-  const channelLabel = activeChannel
-    ? `${activeChannel.code} · ${activeChannel.name}`
-    : 'Interkom';
+  const primary = liveBroadcasts[0];
+  const isDifferentChannel = primary.channelId !== activeChannelId;
+  if (isOnIntercomTab && !isDifferentChannel && liveBroadcasts.length === 1) return null;
+
+  const extraCount = liveBroadcasts.length - 1;
 
   return (
-    <div
-      role="status"
-      className={`rounded-xl border px-4 py-3 shadow-xs flex flex-wrap items-center justify-between gap-3 ${
-        audioNeedsUnlock
-          ? 'bg-amber-50 border-amber-300 text-amber-950'
-          : 'bg-gradient-to-r from-[#0B1F4D] via-[#1E40AF] to-[#2563EB] border-blue-900 text-white'
-      }`}
-    >
-      <div className="flex items-center gap-3 min-w-0">
-        <div
-          className={`w-10 h-10 rounded-lg flex items-center justify-center shrink-0 ${
-            audioNeedsUnlock
-              ? 'bg-amber-200 text-amber-900'
-              : 'bg-emerald-400/20 border border-emerald-300/40 text-emerald-200'
-          }`}
-        >
-          <Radio className={`w-5 h-5 ${hasLiveSignal ? 'animate-pulse' : ''}`} />
-        </div>
-        <div className="min-w-0">
-          {audioNeedsUnlock ? (
-            <>
-              <div className="text-xs font-extrabold uppercase tracking-wide">
-                Speaker Radio Perlu Diaktifkan
-              </div>
-              <div className="text-xs text-amber-900 truncate">
-                Ada suara masuk di {channelLabel}. Ketuk tombol di kanan agar audio terdengar otomatis.
-              </div>
-            </>
-          ) : (
-            <>
-              <div className="flex items-center gap-2 text-[11px] font-bold uppercase tracking-wider text-blue-100">
-                <span className="inline-block w-2 h-2 rounded-full bg-emerald-400 animate-ping" />
-                <span>
-                  {playingSpeakerName
-                    ? 'RX · Menerima Suara'
-                    : 'TX Masuk · Rekan Sedang Bicara'}
-                </span>
-                <span className="font-mono opacity-85">{channelLabel}</span>
-              </div>
-              <div className="text-sm font-bold truncate mt-0.5">{speakerLabel}</div>
-            </>
-          )}
+    <div className="rounded-xl border border-emerald-300 bg-emerald-50 px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
+      <div className="flex items-center gap-2.5 min-w-0">
+        <span className="relative flex h-2.5 w-2.5 shrink-0">
+          <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-500 opacity-75" />
+          <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-emerald-600" />
+        </span>
+        <div className="min-w-0 text-xs text-emerald-950">
+          <span className="font-bold">
+            RX LIVE · {primary.channelCode} {primary.channelName}
+          </span>{' '}
+          <span className="text-emerald-800">
+            — {primary.speakerName} sedang berbicara
+            {extraCount > 0 ? ` (+${extraCount} channel aktif lainnya)` : ''}
+          </span>
         </div>
       </div>
-
       <div className="flex items-center gap-2 shrink-0">
-        {audioNeedsUnlock ? (
+        {isDifferentChannel && (
           <button
             type="button"
-            onClick={onUnlockAudio}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[40px] rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold cursor-pointer"
+            onClick={() => onSelectChannel(primary.channelId)}
+            className="px-2.5 py-1.5 min-h-[34px] rounded-lg border border-emerald-300 bg-white text-emerald-900 hover:bg-emerald-100 text-[11px] font-bold cursor-pointer whitespace-nowrap"
           >
-            <Volume2 className="w-4 h-4" />
-            Aktifkan Speaker
-          </button>
-        ) : (
-          <button
-            type="button"
-            onClick={onToggleSpeaker}
-            className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] rounded-lg bg-white/15 hover:bg-white/25 text-white text-xs font-semibold cursor-pointer"
-          >
-            {speakerEnabled ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
-            {speakerEnabled ? 'Speaker ON' : 'Mute'}
+            Balas di {primary.channelCode}
           </button>
         )}
-
         {!isOnIntercomTab && (
           <button
             type="button"
             onClick={onOpenIntercomTab}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[40px] rounded-lg bg-white text-slate-900 hover:bg-blue-50 text-xs font-bold cursor-pointer"
+            className="px-3 py-1.5 min-h-[34px] rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-[11px] font-bold cursor-pointer whitespace-nowrap"
           >
             Buka Interkom
           </button>
@@ -161,8 +118,7 @@ interface IntercomViewProps {
   rogerBeepEnabled: boolean;
   headsetPttEnabled: boolean;
   volume: number;
-  audioNeedsUnlock: boolean;
-  playingSpeakerName: string | null;
+  playingSpeakersByChannel: Record<string, string>;
   intercomError: string | null;
   onSelectChannel: (channelId: string) => void;
   onChangeTalkMode: (mode: IntercomTalkMode) => void;
@@ -170,13 +126,18 @@ interface IntercomViewProps {
   onToggleRogerBeep: () => void;
   onToggleHeadsetPtt: () => void;
   onChangeVolume: (vol: number) => void;
-  onUnlockAudio: () => void;
   onStartTransmit: () => Promise<void>;
   onStopTransmitAndSend: () => Promise<void>;
   onCancelTransmit: () => void;
   onCreateChannel: (params: {code: string; name: string; description: string}) => Promise<void>;
   onRequestDeleteChannel: (channel: IntercomChannelDoc) => void;
 }
+
+const VOLUME_PRESETS = [
+  {label: '100%', value: 1.0},
+  {label: '200%', value: 2.0},
+  {label: 'MAX 300%', value: MAX_VOLUME_BOOST},
+];
 
 export const IntercomView: React.FC<IntercomViewProps> = ({
   currentUserUid,
@@ -194,8 +155,7 @@ export const IntercomView: React.FC<IntercomViewProps> = ({
   rogerBeepEnabled,
   headsetPttEnabled,
   volume,
-  audioNeedsUnlock,
-  playingSpeakerName,
+  playingSpeakersByChannel,
   intercomError,
   onSelectChannel,
   onChangeTalkMode,
@@ -203,91 +163,54 @@ export const IntercomView: React.FC<IntercomViewProps> = ({
   onToggleRogerBeep,
   onToggleHeadsetPtt,
   onChangeVolume,
-  onUnlockAudio,
   onStartTransmit,
   onStopTransmitAndSend,
   onCancelTransmit,
   onCreateChannel,
   onRequestDeleteChannel,
 }) => {
-  const [nowTick, setNowTick] = useState(() => Date.now());
-  const [showAddChannel, setShowAddChannel] = useState(false);
+  const [addFormOpen, setAddFormOpen] = useState(false);
   const [newCode, setNewCode] = useState('');
   const [newName, setNewName] = useState('');
   const [newDesc, setNewDesc] = useState('');
-  const [creatingChannel, setCreatingChannel] = useState(false);
-  const [channelFormError, setChannelFormError] = useState<string | null>(null);
+  const [creating, setCreating] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+  const pointerActiveRef = useRef(false);
 
-  const pttPointerActiveRef = useRef(false);
-  const spaceKeyActiveRef = useRef(false);
+  const activeChannel =
+    channels.find((c) => c.id === activeChannelId) ?? channels[0] ?? null;
 
-  // Refresh floor-lock staleness indicator periodically
-  useEffect(() => {
-    const id = window.setInterval(() => setNowTick(Date.now()), 3000);
-    return () => window.clearInterval(id);
-  }, []);
+  const remoteSpeakerName =
+    activeChannel &&
+    isChannelSpeakerActive(activeChannel) &&
+    activeChannel.activeSpeakerUid !== currentUserUid
+      ? activeChannel.activeSpeakerName ?? activeChannel.activeSpeakerEmail ?? 'Anggota'
+      : null;
 
-  const activeChannel = useMemo(
-    () => channels.find((c) => c.id === activeChannelId) ?? channels[0] ?? null,
-    [channels, activeChannelId],
-  );
+  const activeChannelLiveSpeaker =
+    (activeChannel ? playingSpeakersByChannel[activeChannel.id] : null) ?? remoteSpeakerName;
 
-  const remoteSpeakerName = useMemo(() => {
-    if (!activeChannel) return null;
-    if (!isChannelSpeakerActive(activeChannel, nowTick)) return null;
-    if (activeChannel.activeSpeakerUid === currentUserUid) return null;
-    return activeChannel.activeSpeakerName ?? activeChannel.activeSpeakerEmail ?? 'Anggota';
-  }, [activeChannel, currentUserUid, nowTick]);
+  const anyLiveBroadcast = Object.entries(playingSpeakersByChannel)[0] ?? null;
+  const anyLiveChannelDoc = anyLiveBroadcast
+    ? channels.find((c) => c.id === anyLiveBroadcast[0]) ?? null
+    : null;
 
-  const isBusyByOther = Boolean(remoteSpeakerName) && !isTransmitting;
-  const canStartTx = isOnline && !isSendingAudio && !isBusyByOther;
+  // All approved users can ALWAYS transmit on any active channel without being locked out
+  const canStartTx = isOnline && !isSendingAudio;
 
-  const radioStatus = useMemo(() => {
-    if (!isOnline) {
-      return {label: 'OFFLINE', detail: 'Menunggu koneksi internet untuk siaran suara', tone: 'slate'};
-    }
-    if (isTransmitting) {
-      return {label: 'TX · MENGIRIM', detail: 'Mikrofon aktif — suara langsung disiarkan ke seluruh perangkat', tone: 'red'};
-    }
-    if (isSendingAudio) {
-      return {label: 'MENGIRIM...', detail: 'Mengirim transmisi suara ke channel', tone: 'amber'};
-    }
-    if (playingSpeakerName) {
-      return {
-        label: 'RX · MENERIMA',
-        detail: `Menerima suara langsung dari ${playingSpeakerName}`,
-        tone: 'emerald',
-      };
-    }
-    if (remoteSpeakerName) {
-      return {
-        label: 'SALURAN SIBUK',
-        detail: `${remoteSpeakerName} sedang berbicara di channel ini`,
-        tone: 'amber',
-      };
-    }
-    return {
-      label: speakerEnabled ? 'STANDBY · SIAP' : 'SPEAKER MUTE',
-      detail: speakerEnabled
-        ? 'Terhubung — suara masuk otomatis terdengar langsung di perangkat ini'
-        : 'Speaker dimatikan sementara — nyalakan agar suara terdengar',
-      tone: speakerEnabled ? 'blue' : 'slate',
-    };
-  }, [isOnline, isTransmitting, isSendingAudio, playingSpeakerName, remoteSpeakerName, speakerEnabled]);
-
-  // PTT hold pointer handlers
   const handlePttPointerDown = useCallback(
     (e: React.PointerEvent<HTMLButtonElement>) => {
+      if (talkMode !== 'ptt') return;
       e.preventDefault();
-      if (talkMode !== 'ptt' || !canStartTx || pttPointerActiveRef.current) return;
-      pttPointerActiveRef.current = true;
+      if (!canStartTx || pointerActiveRef.current) return;
+      pointerActiveRef.current = true;
       try {
         e.currentTarget.setPointerCapture(e.pointerId);
       } catch {
-        // Ignore pointer capture unsupported errors
+        // Ignore unsupported pointer capture
       }
       void onStartTransmit().catch(() => {
-        pttPointerActiveRef.current = false;
+        pointerActiveRef.current = false;
       });
     },
     [talkMode, canStartTx, onStartTransmit],
@@ -295,9 +218,9 @@ export const IntercomView: React.FC<IntercomViewProps> = ({
 
   const handlePttPointerEnd = useCallback(
     (e: React.PointerEvent<HTMLButtonElement>) => {
-      if (talkMode !== 'ptt' || !pttPointerActiveRef.current) return;
+      if (talkMode !== 'ptt' || !pointerActiveRef.current) return;
       e.preventDefault();
-      pttPointerActiveRef.current = false;
+      pointerActiveRef.current = false;
       try {
         if (e.currentTarget.hasPointerCapture(e.pointerId)) {
           e.currentTarget.releasePointerCapture(e.pointerId);
@@ -310,307 +233,280 @@ export const IntercomView: React.FC<IntercomViewProps> = ({
     [talkMode, onStopTransmitAndSend],
   );
 
-  // Desktop Spacebar shortcut for PTT mode (only when not typing in an input/textarea)
-  useEffect(() => {
-    if (talkMode !== 'ptt') return;
-
-    const isEditableElement = (target: EventTarget | null): boolean => {
-      if (!(target instanceof HTMLElement)) return false;
-      const tag = target.tagName.toLowerCase();
-      return tag === 'input' || tag === 'textarea' || tag === 'select' || target.isContentEditable;
-    };
-
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.code !== 'Space' || e.repeat || isEditableElement(e.target)) return;
-      if (!canStartTx || spaceKeyActiveRef.current) return;
-      e.preventDefault();
-      spaceKeyActiveRef.current = true;
-      void onStartTransmit().catch(() => {
-        spaceKeyActiveRef.current = false;
-      });
-    };
-
-    const onKeyUp = (e: KeyboardEvent) => {
-      if (e.code !== 'Space' || !spaceKeyActiveRef.current) return;
-      e.preventDefault();
-      spaceKeyActiveRef.current = false;
+  const handleLockClick = useCallback(() => {
+    if (talkMode !== 'lock') return;
+    if (isTransmitting) {
       void onStopTransmitAndSend();
-    };
+    } else if (canStartTx) {
+      void onStartTransmit().catch(() => {});
+    }
+  }, [talkMode, isTransmitting, canStartTx, onStartTransmit, onStopTransmitAndSend]);
 
-    window.addEventListener('keydown', onKeyDown);
-    window.addEventListener('keyup', onKeyUp);
-    return () => {
-      window.removeEventListener('keydown', onKeyDown);
-      window.removeEventListener('keyup', onKeyUp);
-    };
-  }, [talkMode, canStartTx, onStartTransmit, onStopTransmitAndSend]);
-
-  const handleOpenAddChannelForm = () => {
-    const nextNum = channels.length + 1;
-    setNewCode(`CH ${String(nextNum).padStart(2, '0')}`);
-    setNewName('');
-    setNewDesc('');
-    setChannelFormError(null);
-    setShowAddChannel(true);
-  };
-
-  const handleSubmitNewChannel = async (e: React.FormEvent) => {
+  const handleCreateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setChannelFormError(null);
+    setFormError(null);
     if (!newCode.trim() || !newName.trim()) {
-      setChannelFormError('Kode channel dan nama channel wajib diisi.');
+      setFormError('Kode dan nama channel wajib diisi.');
       return;
     }
-    setCreatingChannel(true);
+    setCreating(true);
     try {
       await onCreateChannel({
         code: newCode.trim(),
         name: newName.trim(),
-        description: newDesc.trim() || 'Channel koordinasi operasional lapangan',
+        description: newDesc.trim(),
       });
-      setShowAddChannel(false);
       setNewCode('');
       setNewName('');
       setNewDesc('');
+      setAddFormOpen(false);
     } catch (err) {
-      setChannelFormError(
-        err instanceof Error ? err.message : 'Gagal membuat channel interkom baru.',
-      );
+      setFormError(err instanceof Error ? err.message : 'Gagal membuat channel baru.');
     } finally {
-      setCreatingChannel(false);
+      setCreating(false);
     }
   };
 
-  // Visual equalizer bar heights driven by live micLevel
-  const meterBars = useMemo(() => {
-    const weights = [0.45, 0.72, 0.92, 1, 0.88, 0.98, 0.75, 0.5];
-    return weights.map((w) => {
-      if (!isTransmitting) return 14;
-      const base = Math.max(18, Math.round(micLevel * w));
-      return Math.min(100, base);
-    });
-  }, [isTransmitting, micLevel]);
+  const volumePct = Math.round(volume * 100);
 
   return (
-    <div className="space-y-5">
-      {/* Audio Autoplay Unlock Prompt */}
-      {audioNeedsUnlock && (
-        <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3.5 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-start gap-3 min-w-0">
-            <Volume2 className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+    <div className="space-y-4">
+      {/* Header Banner */}
+      <section className="rounded-2xl bg-gradient-to-r from-[#0B1F4D] via-[#1E40AF] to-[#60A5FA] text-white p-4 sm:p-5 shadow-xs">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-11 h-11 rounded-xl bg-white/15 border border-white/25 flex items-center justify-center shrink-0">
+              <Radio className="w-6 h-6 text-white" />
+            </div>
             <div className="min-w-0">
-              <div className="text-sm font-bold text-amber-950">
-                Aktifkan Speaker Radio di Perangkat Ini
-              </div>
-              <p className="text-xs text-amber-900 mt-0.5">
-                Browser menahan suara otomatis sebelum ada sentuhan pertama. Ketuk tombol di kanan agar suara interkom langsung terdengar.
+              <h1 className="font-display font-extrabold text-lg sm:text-xl leading-tight">
+                Interkom Handy Talky
+              </h1>
+              <p className="text-xs text-blue-100 mt-0.5">
+                Semua channel aktif terdengar otomatis di loudspeaker booster (hingga 300%) &amp; semua anggota bebas bicara kapan saja.
               </p>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={onUnlockAudio}
-            className="inline-flex items-center gap-2 px-4 py-2.5 min-h-[42px] rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold cursor-pointer shrink-0"
-          >
-            <Volume2 className="w-4 h-4" />
-            Aktifkan Speaker Radio
-          </button>
+
+          <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-white/95 text-slate-900 text-xs font-bold shrink-0">
+            <span
+              className={`w-2.5 h-2.5 rounded-full ${
+                !isOnline
+                  ? 'bg-amber-500'
+                  : isTransmitting
+                    ? 'bg-red-600 animate-pulse'
+                    : anyLiveBroadcast || activeChannelLiveSpeaker
+                      ? 'bg-emerald-600 animate-pulse'
+                      : 'bg-slate-400'
+              }`}
+            />
+            <span className="font-mono">
+              {!isOnline
+                ? 'OFFLINE'
+                : isTransmitting
+                  ? 'TX LIVE'
+                  : anyLiveBroadcast || activeChannelLiveSpeaker
+                    ? 'RX ALL CH'
+                    : 'MONITOR ALL'}
+            </span>
+          </div>
+        </div>
+      </section>
+
+      {/* Honest Offline RF Hardware Limitation Notice */}
+      {!isOnline && (
+        <div className="rounded-xl border border-amber-300 bg-amber-50 p-4 flex items-start gap-3">
+          <WifiOff className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+          <div className="text-xs text-amber-950 space-y-1">
+            <div className="font-bold">
+              Koneksi Internet Terputus — Gunakan Handy Talky (Radio Frekuensi) Fisik
+            </div>
+            <p className="text-amber-900 leading-relaxed">
+              Ponsel dan browser web tidak memiliki perangkat keras pemancar radio VHF/UHF sehingga
+              tidak dapat mengirim suara melalui jaringan radio frekuensi (RF) saat internet mati
+              total. Untuk komunikasi suara tanpa internet di area bencana, gunakan unit Handy Talky
+              RF fisik. Fitur peta, daftar karyawan, dan check-in offline di aplikasi ini tetap dapat
+              digunakan normal.
+            </p>
+          </div>
         </div>
       )}
 
-      {/* Main 2-Column Tactical Radio Console */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-        {/* Left Column: Channels & Standby Listeners */}
-        <section className="lg:col-span-5 space-y-4">
-          <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
-            <div className="px-4 py-3.5 bg-gradient-to-r from-[#0B1F4D] via-[#1E40AF] to-[#60A5FA] flex items-center justify-between gap-3">
-              <div className="flex items-center gap-2.5 text-white min-w-0">
-                <Radio className="w-5 h-5 shrink-0" />
-                <div className="min-w-0">
-                  <h2 className="font-display font-bold text-sm leading-tight truncate">
-                    Channel Interkom HT
-                  </h2>
-                  <p className="text-[11px] text-blue-100 truncate">
-                    {channels.length} saluran aktif tersedia
-                  </p>
-                </div>
+      {intercomError && (
+        <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 flex items-start gap-2.5 text-xs text-red-900">
+          <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+          <span>{intercomError}</span>
+        </div>
+      )}
+
+      {/* Main Grid: Channels & Listeners (left) | Live PTT Console (right) */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        {/* Left: Channel Selector & Standby Devices */}
+        <div className="lg:col-span-5 space-y-4">
+          <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-3 shadow-2xs">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <h2 className="font-display font-bold text-sm text-slate-900">
+                  Daftar Channel Radio (All-RX)
+                </h2>
+                <p className="text-[11px] text-slate-500">
+                  Semua channel otomatis dimonitor. Pilih channel untuk tujuan bicara (TX).
+                </p>
               </div>
               {isOwner && (
                 <button
                   type="button"
-                  onClick={handleOpenAddChannelForm}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[38px] rounded-lg bg-white text-[#0B1F4D] hover:bg-blue-50 text-xs font-bold cursor-pointer shrink-0 shadow-2xs"
+                  onClick={() => {
+                    setAddFormOpen((v) => !v);
+                    setFormError(null);
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 min-h-[34px] rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-bold cursor-pointer whitespace-nowrap"
                 >
-                  <Plus className="w-4 h-4" />
-                  Tambah Channel
+                  {addFormOpen ? <X className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5" />}
+                  {addFormOpen ? 'Tutup' : 'Tambah Channel'}
                 </button>
               )}
             </div>
 
-            {/* Owner Add Channel Form */}
-            {isOwner && showAddChannel && (
+            {isOwner && addFormOpen && (
               <form
-                onSubmit={(e) => void handleSubmitNewChannel(e)}
-                className="p-4 bg-blue-50/70 border-b border-blue-200 space-y-3"
+                onSubmit={(e) => void handleCreateSubmit(e)}
+                className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5"
               >
-                <div className="flex items-center justify-between">
-                  <div className="text-xs font-bold text-slate-900">Buat Channel Interkom Baru</div>
-                  <button
-                    type="button"
-                    onClick={() => setShowAddChannel(false)}
-                    className="p-1 text-slate-500 hover:text-slate-900 cursor-pointer"
-                    aria-label="Tutup form"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                  <div>
-                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                      Kode
-                    </label>
-                    <input
-                      type="text"
-                      value={newCode}
-                      onChange={(e) => setNewCode(e.target.value)}
-                      placeholder="CH 05"
-                      maxLength={20}
-                      className="w-full px-3 py-2 min-h-[40px] rounded-lg border border-slate-300 bg-white text-xs font-mono font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600"
-                    />
-                  </div>
-                  <div className="sm:col-span-2">
-                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                      Nama Channel
-                    </label>
-                    <input
-                      type="text"
-                      value={newName}
-                      onChange={(e) => setNewName(e.target.value)}
-                      placeholder="Contoh: Logistik / Gudang"
-                      maxLength={80}
-                      className="w-full px-3 py-2 min-h-[40px] rounded-lg border border-slate-300 bg-white text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600"
-                    />
-                  </div>
-                </div>
-
-                <div>
-                  <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                    Keterangan Singkat (Opsional)
-                  </label>
+                <div className="grid grid-cols-3 gap-2">
                   <input
                     type="text"
-                    value={newDesc}
-                    onChange={(e) => setNewDesc(e.target.value)}
-                    placeholder="Koordinasi area atau regu khusus"
-                    maxLength={240}
-                    className="w-full px-3 py-2 min-h-[40px] rounded-lg border border-slate-300 bg-white text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                    value={newCode}
+                    onChange={(e) => setNewCode(e.target.value)}
+                    placeholder="CH 05"
+                    maxLength={20}
+                    className="col-span-1 px-2.5 py-2 text-xs font-mono uppercase rounded-lg border border-slate-300 bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
+                  <input
+                    type="text"
+                    value={newName}
+                    onChange={(e) => setNewName(e.target.value)}
+                    placeholder="Nama channel"
+                    maxLength={80}
+                    className="col-span-2 px-2.5 py-2 text-xs rounded-lg border border-slate-300 bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600"
                   />
                 </div>
-
-                {channelFormError && (
-                  <p className="text-xs font-semibold text-red-700">{channelFormError}</p>
-                )}
-
-                <div className="flex items-center justify-end gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setShowAddChannel(false)}
-                    disabled={creatingChannel}
-                    className="px-3 py-2 min-h-[38px] rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-50 cursor-pointer"
-                  >
-                    Batal
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={creatingChannel}
-                    className="px-4 py-2 min-h-[38px] rounded-lg bg-[#0B1F4D] hover:bg-[#1E3A8A] text-white text-xs font-bold cursor-pointer disabled:opacity-60"
-                  >
-                    {creatingChannel ? 'Menyimpan...' : 'Simpan Channel'}
-                  </button>
-                </div>
+                <input
+                  type="text"
+                  value={newDesc}
+                  onChange={(e) => setNewDesc(e.target.value)}
+                  placeholder="Deskripsi singkat (opsional)"
+                  maxLength={240}
+                  className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-300 bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                />
+                {formError && <p className="text-[11px] font-semibold text-red-700">{formError}</p>}
+                <button
+                  type="submit"
+                  disabled={creating}
+                  className="w-full py-2 min-h-[38px] rounded-lg bg-[#1E40AF] hover:bg-[#1E3A8A] text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+                >
+                  {creating ? 'Menyimpan...' : 'Simpan Channel Baru'}
+                </button>
               </form>
             )}
 
-            {/* Channel List */}
-            <div className="divide-y divide-slate-100">
-              {channels.map((ch) => {
-                const isSelected = ch.id === activeChannel?.id;
-                const speakerLive = isChannelSpeakerActive(ch, nowTick);
-                const liveSpeakerLabel =
-                  speakerLive && ch.activeSpeakerName ? ch.activeSpeakerName : null;
-
-                return (
-                  <div
-                    key={ch.id}
-                    className={`flex items-center justify-between gap-2 px-3.5 py-3 transition-colors ${
-                      isSelected ? 'bg-blue-50/90' : 'hover:bg-slate-50'
-                    }`}
-                  >
-                    <button
-                      type="button"
-                      disabled={isTransmitting}
-                      onClick={() => onSelectChannel(ch.id)}
-                      className="flex-1 flex items-start gap-3 text-left min-w-0 cursor-pointer disabled:cursor-not-allowed"
+            <div className="space-y-2">
+              {channels.length === 0 ? (
+                <div className="text-xs text-slate-500 py-6 text-center border border-dashed border-slate-200 rounded-xl">
+                  {isOnline
+                    ? 'Memuat daftar channel interkom...'
+                    : 'Offline — daftar channel belum tersedia.'}
+                </div>
+              ) : (
+                channels.map((ch) => {
+                  const selected = ch.id === activeChannelId;
+                  const chRxSpeaker = playingSpeakersByChannel[ch.id] ?? null;
+                  const chSpeaking = Boolean(chRxSpeaker) || isChannelSpeakerActive(ch);
+                  return (
+                    <div
+                      key={ch.id}
+                      className={`flex items-center justify-between gap-2 p-2.5 rounded-xl border transition-colors ${
+                        selected
+                          ? 'bg-[#0B1F4D] border-[#0B1F4D] text-white'
+                          : chSpeaking
+                            ? 'bg-emerald-50 border-emerald-300 text-slate-900'
+                            : 'bg-white border-slate-200 text-slate-900 hover:bg-slate-50'
+                      }`}
                     >
-                      <div
-                        className={`px-2.5 py-1.5 rounded-lg font-mono text-xs font-extrabold shrink-0 border ${
-                          isSelected
-                            ? 'bg-[#0B1F4D] text-white border-[#0B1F4D]'
-                            : 'bg-slate-100 text-slate-800 border-slate-200'
-                        }`}
-                      >
-                        {ch.code}
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2">
-                          <span
-                            className={`text-sm font-bold truncate ${
-                              isSelected ? 'text-[#0B1F4D]' : 'text-slate-900'
-                            }`}
-                          >
-                            {ch.name}
-                          </span>
-                          {liveSpeakerLabel && (
-                            <span className="inline-flex items-center gap-1 text-[10px] font-bold text-red-700 shrink-0">
-                              <span className="w-2 h-2 rounded-full bg-red-600 animate-ping" />
-                              ON AIR
-                            </span>
-                          )}
-                        </div>
-                        <p className="text-xs text-slate-500 truncate mt-0.5">
-                          {liveSpeakerLabel
-                            ? `${liveSpeakerLabel} sedang berbicara...`
-                            : ch.description || 'Saluran komunikasi suara'}
-                        </p>
-                      </div>
-                    </button>
-
-                    {isOwner && !ch.isDefault && (
                       <button
                         type="button"
-                        disabled={isTransmitting}
-                        onClick={() => onRequestDeleteChannel(ch)}
-                        title={`Hapus ${ch.code} ${ch.name}`}
-                        className="p-2 min-w-[38px] min-h-[38px] inline-flex items-center justify-center rounded-lg text-slate-400 hover:text-red-700 hover:bg-red-50 transition-colors cursor-pointer shrink-0 disabled:opacity-40"
+                        onClick={() => onSelectChannel(ch.id)}
+                        disabled={isTransmitting && !selected}
+                        className="flex-1 min-w-0 text-left flex items-center gap-2.5 cursor-pointer disabled:opacity-60"
                       >
-                        <Trash2 className="w-4 h-4" />
+                        <span
+                          className={`px-2 py-1 rounded-md text-[11px] font-mono font-bold shrink-0 ${
+                            selected
+                              ? 'bg-white/20 text-white'
+                              : chSpeaking
+                                ? 'bg-emerald-600 text-white'
+                                : 'bg-slate-100 text-slate-800 border border-slate-200'
+                          }`}
+                        >
+                          {ch.code}
+                        </span>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-xs font-bold truncate">{ch.name}</span>
+                            {chSpeaking && (
+                              <span
+                                className={`w-2 h-2 rounded-full shrink-0 animate-pulse ${
+                                  selected ? 'bg-emerald-300' : 'bg-emerald-600'
+                                }`}
+                                title="Channel sedang aktif"
+                              />
+                            )}
+                          </div>
+                          <p
+                            className={`text-[11px] truncate ${
+                              selected
+                                ? 'text-blue-100'
+                                : chSpeaking
+                                  ? 'text-emerald-800 font-semibold'
+                                  : 'text-slate-500'
+                            }`}
+                          >
+                            {chRxSpeaker
+                              ? `RX LIVE: ${chRxSpeaker}`
+                              : ch.description || (selected ? 'Channel TX aktif' : 'Dimonitor otomatis')}
+                          </p>
+                        </div>
                       </button>
-                    )}
-                  </div>
-                );
-              })}
+
+                      {isOwner && !ch.isDefault && (
+                        <button
+                          type="button"
+                          onClick={() => onRequestDeleteChannel(ch)}
+                          title={`Hapus ${ch.name}`}
+                          className={`p-2 rounded-lg shrink-0 cursor-pointer transition-colors ${
+                            selected
+                              ? 'text-blue-100 hover:bg-white/15 hover:text-white'
+                              : 'text-slate-400 hover:bg-red-50 hover:text-red-700'
+                          }`}
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      )}
+                    </div>
+                  );
+                })
+              )}
             </div>
           </div>
 
-          {/* Active Standby Devices / Listeners on Selected Channel */}
-          <div className="bg-white rounded-2xl border border-slate-200 shadow-xs p-4 space-y-3">
+          {/* Standby Listeners */}
+          <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-3 shadow-2xs">
             <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 text-slate-900">
-                <Users className="w-4 h-4 text-blue-700" />
-                <h3 className="text-xs font-bold uppercase tracking-wider">
-                  Perangkat Standby ({activeChannel?.code ?? 'CH'})
-                </h3>
+              <div className="flex items-center gap-2">
+                <Users className="w-4 h-4 text-slate-600" />
+                <h2 className="font-display font-bold text-sm text-slate-900">
+                  Perangkat Standby
+                </h2>
               </div>
               <span className="font-mono text-xs font-bold text-emerald-700 tabular-nums">
                 {listeners.length} aktif
@@ -618,330 +514,296 @@ export const IntercomView: React.FC<IntercomViewProps> = ({
             </div>
 
             {listeners.length === 0 ? (
-              <p className="text-xs text-slate-500">
-                Menghubungkan status standby perangkat di saluran ini...
+              <p className="text-xs text-slate-500 py-2">
+                Belum ada perangkat lain yang terdeteksi standby di channel ini.
               </p>
             ) : (
-              <div className="flex flex-wrap gap-2">
-                {listeners.map((listener) => {
-                  const isMe = listener.uid === currentUserUid;
-                  return (
-                    <div
-                      key={listener.uid}
-                      className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold ${
-                        isMe
-                          ? 'bg-blue-50 border-blue-200 text-[#0B1F4D]'
-                          : 'bg-slate-50 border-slate-200 text-slate-700'
-                      }`}
-                    >
+              <ul className="space-y-1.5 max-h-48 overflow-y-auto">
+                {listeners.map((l) => (
+                  <li
+                    key={l.id}
+                    className="flex items-center justify-between gap-2 text-xs px-2.5 py-2 rounded-lg bg-slate-50 border border-slate-100"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
                       <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
-                      <span className="truncate max-w-[160px]">{listener.displayName}</span>
-                      {isMe && <span className="text-[10px] text-blue-700 font-bold">(Anda)</span>}
+                      <span className="font-semibold text-slate-900 truncate">
+                        {l.displayName}
+                        {l.uid === currentUserUid ? ' (Anda)' : ''}
+                      </span>
                     </div>
-                  );
-                })}
-              </div>
+                    <span className="text-[10px] font-mono text-slate-500 truncate max-w-[120px]">
+                      {l.email}
+                    </span>
+                  </li>
+                ))}
+              </ul>
             )}
           </div>
-        </section>
+        </div>
 
-        {/* Right Column: Pure Live Handy Talky Transceiver Deck (no transmission history) */}
-        <section className="lg:col-span-7">
-          <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
-            {/* Radio Digital Display Header */}
-            <div className="p-4 sm:p-5 bg-gradient-to-r from-[#0B1F4D] via-[#1E3A8A] to-[#2563EB] text-white space-y-3">
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    <span className="font-mono text-xs font-extrabold tracking-wider px-2 py-0.5 rounded bg-white/20 text-white">
-                      {activeChannel?.code ?? 'CH 01'}
-                    </span>
-                    <span
-                      className={`inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider ${
-                        radioStatus.tone === 'red'
-                          ? 'text-red-200'
-                          : radioStatus.tone === 'emerald'
-                            ? 'text-emerald-200'
-                            : radioStatus.tone === 'amber'
-                              ? 'text-amber-200'
-                              : 'text-blue-100'
-                      }`}
-                    >
-                      <span
-                        className={`w-2 h-2 rounded-full ${
-                          radioStatus.tone === 'red'
-                            ? 'bg-red-400 animate-ping'
-                            : radioStatus.tone === 'emerald'
-                              ? 'bg-emerald-400 animate-pulse'
-                              : radioStatus.tone === 'amber'
-                                ? 'bg-amber-300 animate-pulse'
-                                : 'bg-sky-300'
-                        }`}
-                      />
-                      {radioStatus.label}
-                    </span>
-                  </div>
-                  <h2 className="font-display font-extrabold text-xl sm:text-2xl leading-tight mt-1.5 truncate">
-                    {activeChannel?.name ?? 'Komando Utama'}
-                  </h2>
-                  <p className="text-xs text-blue-100 mt-0.5">{radioStatus.detail}</p>
+        {/* Right: Main Handy Talky PTT Console */}
+        <div className="lg:col-span-7 space-y-4">
+          <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-5 shadow-2xs">
+            {/* Active Channel & Audio Controls */}
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
+              <div className="min-w-0">
+                <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                  Channel Bicara (TX) · Semua Channel Terdengar
                 </div>
-
-                {/* Speaker, Headset PTT & Roger Beep Controls */}
-                <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  <button
-                    type="button"
-                    onClick={onToggleSpeaker}
-                    className={`inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] rounded-lg border text-xs font-bold transition-colors cursor-pointer ${
-                      speakerEnabled
-                        ? 'bg-white text-[#0B1F4D] border-white hover:bg-blue-50'
-                        : 'bg-white/10 text-blue-100 border-white/25 hover:bg-white/20'
-                    }`}
-                  >
-                    {speakerEnabled ? (
-                      <Volume2 className="w-4 h-4 text-emerald-700" />
-                    ) : (
-                      <VolumeX className="w-4 h-4 text-red-300" />
-                    )}
-                    {speakerEnabled ? 'Speaker ON' : 'Mute'}
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={onToggleHeadsetPtt}
-                    title="Aktifkan kontrol PTT lewat tombol fisik on/off headset"
-                    className={`inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] rounded-lg border text-xs font-bold transition-colors cursor-pointer ${
-                      headsetPttEnabled
-                        ? 'bg-emerald-500/25 text-white border-emerald-300/60 hover:bg-emerald-500/35'
-                        : 'bg-transparent text-blue-200 border-white/20 hover:bg-white/10'
-                    }`}
-                  >
-                    <Headphones className="w-4 h-4" />
-                    Headset {headsetPttEnabled ? 'ON' : 'OFF'}
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={onToggleRogerBeep}
-                    title="Aktif/nonaktifkan nada roger beep Handy Talky"
-                    className={`inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] rounded-lg border text-xs font-semibold transition-colors cursor-pointer ${
-                      rogerBeepEnabled
-                        ? 'bg-white/20 text-white border-white/30 hover:bg-white/30'
-                        : 'bg-transparent text-blue-200 border-white/20 hover:bg-white/10'
-                    }`}
-                  >
-                    {rogerBeepEnabled ? (
-                      <Bell className="w-4 h-4" />
-                    ) : (
-                      <BellOff className="w-4 h-4" />
-                    )}
-                    Beep
-                  </button>
+                <div className="font-display font-extrabold text-lg text-slate-900 truncate">
+                  {activeChannel ? `${activeChannel.code} · ${activeChannel.name}` : 'CH 01 · Memuat...'}
                 </div>
               </div>
 
-              {/* Volume Bar */}
-              <div className="flex items-center gap-3 pt-2 border-t border-white/15">
-                <span className="text-[11px] font-semibold text-blue-100 shrink-0">
-                  Volume Speaker
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={onToggleSpeaker}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[36px] rounded-lg border text-xs font-bold cursor-pointer ${
+                    speakerEnabled
+                      ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                      : 'bg-slate-100 border-slate-300 text-slate-600'
+                  }`}
+                >
+                  {speakerEnabled ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
+                  {speakerEnabled ? 'Speaker Selalu ON' : 'Mute'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onToggleHeadsetPtt}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[36px] rounded-lg border text-xs font-bold cursor-pointer ${
+                    headsetPttEnabled
+                      ? 'bg-blue-50 border-blue-300 text-blue-800'
+                      : 'bg-slate-100 border-slate-300 text-slate-600'
+                  }`}
+                >
+                  <Headphones className="w-3.5 h-3.5" />
+                  {headsetPttEnabled ? 'Headset ON' : 'Headset OFF'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onToggleRogerBeep}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[36px] rounded-lg border text-xs font-bold cursor-pointer ${
+                    rogerBeepEnabled
+                      ? 'bg-slate-900 border-slate-900 text-white'
+                      : 'bg-slate-100 border-slate-300 text-slate-600'
+                  }`}
+                >
+                  {rogerBeepEnabled ? <Bell className="w-3.5 h-3.5" /> : <BellOff className="w-3.5 h-3.5" />}
+                  Beep
+                </button>
+              </div>
+            </div>
+
+            {/* Boosted Loudspeaker Volume Slider (0% – 300%) + Presets */}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="font-bold text-slate-700 inline-flex items-center gap-1.5">
+                  <Volume2 className="w-4 h-4 text-[#1E40AF]" />
+                  Booster Volume Loudspeaker
                 </span>
+                <span
+                  className={`font-mono font-extrabold tabular-nums ${
+                    volumePct > 150 ? 'text-[#1E40AF]' : 'text-slate-800'
+                  }`}
+                >
+                  {volumePct}%{volumePct > 100 ? ' (BOOST)' : ''}
+                </span>
+              </div>
+              <div className="flex items-center gap-3">
                 <input
                   type="range"
                   min={0}
-                  max={100}
-                  value={Math.round(volume * 100)}
+                  max={Math.round(MAX_VOLUME_BOOST * 100)}
+                  step={10}
+                  value={volumePct}
                   onChange={(e) => onChangeVolume(Number(e.target.value) / 100)}
-                  aria-label="Volume Speaker Interkom"
-                  className="flex-1 accent-sky-300 cursor-pointer h-2"
+                  aria-label="Booster volume speaker interkom hingga 300%"
+                  className="flex-1 accent-[#1E40AF] cursor-pointer"
                 />
-                <span className="font-mono text-xs font-bold text-white tabular-nums w-10 text-right">
-                  {Math.round(volume * 100)}%
+              </div>
+              <div className="flex items-center gap-1.5">
+                {VOLUME_PRESETS.map((preset) => {
+                  const isActive = Math.abs(volume - preset.value) < 0.05;
+                  return (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      onClick={() => onChangeVolume(preset.value)}
+                      className={`px-2.5 py-1 rounded-md text-[11px] font-mono font-bold border cursor-pointer transition-colors ${
+                        isActive
+                          ? 'bg-[#0B1F4D] border-[#0B1F4D] text-white'
+                          : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
+                <span className="ml-auto text-[10px] text-slate-500 hidden sm:inline">
+                  Limiter anti-pecah aktif
                 </span>
               </div>
             </div>
 
-            {/* Radio Body: Talk Mode Switcher & Dual PTT / Lock Controls */}
-            <div className="p-5 sm:p-6 space-y-5">
-              {/* Dual Mode Segmented Switch */}
-              <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-slate-100 border border-slate-200">
-                <button
-                  type="button"
-                  disabled={isTransmitting}
-                  onClick={() => onChangeTalkMode('ptt')}
-                  className={`flex items-center justify-center gap-2 px-3 py-2.5 min-h-[42px] rounded-lg text-xs font-bold transition-colors cursor-pointer disabled:opacity-60 ${
-                    talkMode === 'ptt'
-                      ? 'bg-white text-[#0B1F4D] shadow-xs border border-slate-200'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  <Mic className="w-4 h-4 shrink-0" />
-                  <span>Tekan &amp; Tahan (PTT)</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={isTransmitting}
-                  onClick={() => onChangeTalkMode('lock')}
-                  className={`flex items-center justify-center gap-2 px-3 py-2.5 min-h-[42px] rounded-lg text-xs font-bold transition-colors cursor-pointer disabled:opacity-60 ${
-                    talkMode === 'lock'
-                      ? 'bg-white text-[#0B1F4D] shadow-xs border border-slate-200'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  <Lock className="w-4 h-4 shrink-0" />
-                  <span>Kunci Bicara</span>
-                </button>
-              </div>
+            {/* Dual Talk Mode Switcher */}
+            <div className="grid grid-cols-2 gap-2 p-1 bg-slate-100 rounded-xl border border-slate-200">
+              <button
+                type="button"
+                onClick={() => onChangeTalkMode('ptt')}
+                disabled={isTransmitting}
+                className={`py-2 px-3 min-h-[40px] rounded-lg text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors disabled:opacity-60 ${
+                  talkMode === 'ptt'
+                    ? 'bg-white text-slate-900 shadow-xs border border-slate-200'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Mic className="w-3.5 h-3.5" />
+                Tekan &amp; Tahan (PTT)
+              </button>
+              <button
+                type="button"
+                onClick={() => onChangeTalkMode('lock')}
+                disabled={isTransmitting}
+                className={`py-2 px-3 min-h-[40px] rounded-lg text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors disabled:opacity-60 ${
+                  talkMode === 'lock'
+                    ? 'bg-white text-slate-900 shadow-xs border border-slate-200'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Lock className="w-3.5 h-3.5" />
+                Kunci Bicara
+              </button>
+            </div>
 
-              {/* Offline Warning & Honest RF Radio Fallback Guidance */}
-              {!isOnline && (
-                <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 flex items-start gap-2.5 text-xs text-amber-950">
-                  <WifiOff className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
-                  <div className="space-y-1">
-                    <div className="font-bold">
-                      Jaringan Internet Terputus — Gunakan Radio HT Fisik (RF)
-                    </div>
-                    <p className="text-amber-900 leading-relaxed">
-                      Perangkat smartphone dan browser web tidak memiliki pemancar Radio Frequency (VHF/UHF) bawaan. Saat internet mati total, alihkan komunikasi suara ke unit Handy Talky (RF) fisik pada saluran yang sesuai (<strong>{activeChannel?.code ?? 'CH 01'} · {activeChannel?.name ?? 'Komando Utama'}</strong>). Pencatatan Check-in Evakuasi di aplikasi tetap berjalan offline.
-                    </p>
-                  </div>
-                </div>
-              )}
-
-              {/* Mic / Send Error Message */}
-              {intercomError && (
-                <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs font-semibold text-red-800">
-                  {intercomError}
-                </div>
-              )}
-
-              {/* Live Audio Level Bars + TX Timer */}
-              <div className="flex flex-col items-center gap-2">
-                <div
-                  className="h-10 flex items-end justify-center gap-1.5"
-                  aria-hidden="true"
-                >
-                  {meterBars.map((heightPct, idx) => (
-                    <span
-                      key={idx}
-                      style={{height: `${heightPct}%`}}
-                      className={`w-2 rounded-full transition-all duration-75 ${
-                        isTransmitting
-                          ? 'bg-red-600'
-                          : playingSpeakerName
-                            ? 'bg-emerald-500 animate-pulse'
-                            : 'bg-slate-200'
-                      }`}
-                    />
-                  ))}
-                </div>
-                <div className="font-mono text-xs font-bold tabular-nums text-slate-600">
-                  {isTransmitting
-                    ? `LIVE STREAM · ${formatTimerMs(txElapsedMs)} / ${formatTimerMs(MAX_TX_DURATION_MS)}`
-                    : isSendingAudio
-                      ? 'Menyelesaikan siaran...'
-                      : remoteSpeakerName
-                        ? `Saluran digunakan oleh ${remoteSpeakerName}`
-                        : `Siaran suara real-time · Maks. ${Math.round(MAX_TX_DURATION_MS / 1000)} detik per sesi`}
-                </div>
-              </div>
-
-              {/* Primary Talk Controls */}
-              {talkMode === 'ptt' ? (
-                <div className="flex flex-col items-center gap-3">
-                  <button
-                    type="button"
-                    disabled={!canStartTx && !isTransmitting}
-                    onPointerDown={handlePttPointerDown}
-                    onPointerUp={handlePttPointerEnd}
-                    onPointerCancel={handlePttPointerEnd}
-                    onLostPointerCapture={handlePttPointerEnd}
-                    onContextMenu={(e) => e.preventDefault()}
-                    className={`w-44 h-44 sm:w-48 sm:h-48 rounded-full flex flex-col items-center justify-center gap-2 text-white font-display font-extrabold select-none touch-none transition-all cursor-pointer shadow-lg focus:outline-none focus:ring-4 ${
-                      isTransmitting
-                        ? 'bg-red-600 scale-95 ring-8 ring-red-200 shadow-red-300/60'
-                        : canStartTx
-                          ? 'bg-gradient-to-b from-[#1E3A8A] to-[#0B1F4D] hover:from-[#1D4ED8] hover:to-[#1E3A8A] active:scale-95 focus:ring-blue-200'
-                          : 'bg-slate-400 cursor-not-allowed opacity-75'
-                    }`}
-                  >
-                    {isTransmitting ? (
-                      <Mic className="w-12 h-12 animate-pulse" />
-                    ) : !isOnline || isBusyByOther ? (
-                      <MicOff className="w-11 h-11 opacity-85" />
-                    ) : (
-                      <Mic className="w-11 h-11" />
-                    )}
-                    <span className="text-sm uppercase tracking-wider px-3 text-center leading-tight">
-                      {isTransmitting
-                        ? 'Sedang Bicara Live'
-                        : isBusyByOther
-                          ? 'Saluran Sibuk'
-                          : 'Tahan Untuk Bicara'}
-                    </span>
-                    <span className="text-[11px] font-mono font-semibold text-white/80">
-                      {isTransmitting ? 'ON AIR · LIVE' : 'PTT REAL-TIME'}
-                    </span>
-                  </button>
-                  <p className="text-xs text-slate-500 text-center max-w-sm">
-                    Tekan dan tahan tombol (atau <kbd className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-300 font-mono text-[11px]">Spasi</kbd>) untuk berbicara langsung secara real-time—suara Anda otomatis terdengar di semua perangkat saat Anda berbicara.
-                  </p>
-                </div>
+            {/* Live Status Indicator */}
+            <div
+              className={`rounded-xl border px-4 py-3 text-center text-xs font-bold ${
+                isTransmitting
+                  ? 'bg-red-50 border-red-300 text-red-800'
+                  : activeChannelLiveSpeaker || anyLiveBroadcast
+                    ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                    : !isOnline
+                      ? 'bg-amber-50 border-amber-200 text-amber-900'
+                      : 'bg-slate-50 border-slate-200 text-slate-700'
+              }`}
+            >
+              {isTransmitting ? (
+                <span>
+                  SEDANG MENYIARKAN SUARA DI {activeChannel?.code ?? 'CH 01'} ·{' '}
+                  <span className="font-mono tabular-nums">{formatTxTimer(txElapsedMs)}</span>
+                </span>
+              ) : isSendingAudio ? (
+                <span>Menutup transmisi &amp; mengirim Roger Beep...</span>
+              ) : activeChannelLiveSpeaker ? (
+                <span>
+                  MENERIMA (RX) {activeChannel?.code} — {activeChannelLiveSpeaker} berbicara (Anda tetap bisa langsung bicara)
+                </span>
+              ) : anyLiveBroadcast && anyLiveChannelDoc ? (
+                <span>
+                  MENERIMA (RX) {anyLiveChannelDoc.code} — {anyLiveBroadcast[1]} berbicara (Anda tetap bisa bicara di {activeChannel?.code})
+                </span>
+              ) : !isOnline ? (
+                <span>Offline — gunakan Handy Talky (RF) fisik untuk bicara tanpa internet</span>
+              ) : talkMode === 'ptt' ? (
+                <span>Siap — tekan &amp; tahan tombol di bawah untuk bicara di {activeChannel?.code ?? 'CH 01'}</span>
               ) : (
-                <div className="flex flex-col items-center gap-3">
-                  {!isTransmitting ? (
-                    <button
-                      type="button"
-                      disabled={!canStartTx}
-                      onClick={() => void onStartTransmit()}
-                      className={`w-full max-w-sm inline-flex items-center justify-center gap-3 px-6 py-4 min-h-[60px] rounded-2xl text-white font-display font-extrabold text-base transition-all cursor-pointer shadow-md ${
-                        canStartTx
-                          ? 'bg-gradient-to-r from-[#0B1F4D] via-[#1E40AF] to-[#2563EB] hover:brightness-110'
-                          : 'bg-slate-400 cursor-not-allowed opacity-75'
-                      }`}
-                    >
-                      <Lock className="w-5 h-5 shrink-0" />
-                      <span>
-                        {isBusyByOther ? 'Saluran Sedang Digunakan' : 'Mulai Bicara Live (Kunci)'}
-                      </span>
-                    </button>
-                  ) : (
-                    <div className="w-full max-w-sm grid grid-cols-3 gap-2.5">
-                      <button
-                        type="button"
-                        onClick={onCancelTransmit}
-                        className="inline-flex items-center justify-center gap-1.5 px-3 py-3.5 min-h-[54px] rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-bold cursor-pointer"
-                      >
-                        <Square className="w-4 h-4" />
-                        Putus
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void onStopTransmitAndSend()}
-                        className="col-span-2 inline-flex items-center justify-center gap-2 px-4 py-3.5 min-h-[54px] rounded-xl bg-red-600 hover:bg-red-700 text-white text-sm font-extrabold cursor-pointer shadow-md"
-                      >
-                        <Send className="w-4 h-4" />
-                        Selesai Bicara (Ganti)
-                      </button>
-                    </div>
-                  )}
-                  <p className="text-xs text-slate-500 text-center max-w-sm">
-                    Mode hands-free real-time: ketuk sekali untuk mulai bicara langsung tanpa menahan tombol, lalu ketuk <strong>Selesai Bicara</strong> saat selesai.
-                  </p>
-                </div>
-              )}
-
-              {/* Headset PTT Guidance */}
-              {headsetPttEnabled && (
-                <div className="rounded-xl border border-blue-100 bg-blue-50/70 px-3.5 py-2.5 flex items-start gap-2.5 text-xs text-slate-700">
-                  <Headphones className="w-4 h-4 text-[#1E40AF] shrink-0 mt-0.5" />
-                  <span>
-                    <strong>Kontrol Headset Aktif:</strong> tahan tombol fisik on/off pada headset saat berbicara lalu lepas untuk mengirim (untuk headset Bluetooth standar, tekan 1× mulai bicara dan 1× lagi untuk mengirim).
-                  </span>
-                </div>
+                <span>Siap — ketuk sekali untuk mengunci mikrofon (hands-free)</span>
               )}
             </div>
+
+            {/* Center Push-to-Talk Control (ALWAYS enabled online — open channel access) */}
+            <div className="flex flex-col items-center justify-center py-3 gap-4">
+              <button
+                type="button"
+                disabled={!canStartTx && !isTransmitting}
+                onPointerDown={handlePttPointerDown}
+                onPointerUp={handlePttPointerEnd}
+                onPointerCancel={handlePttPointerEnd}
+                onLostPointerCapture={handlePttPointerEnd}
+                onClick={handleLockClick}
+                onContextMenu={(e) => e.preventDefault()}
+                className={`w-44 h-44 sm:w-48 sm:h-48 rounded-full border-4 flex flex-col items-center justify-center gap-2 select-none touch-none transition-all cursor-pointer shadow-lg disabled:opacity-55 ${
+                  isTransmitting
+                    ? 'bg-red-600 border-red-300 text-white scale-[0.97] ring-8 ring-red-200'
+                    : !isOnline
+                      ? 'bg-slate-200 border-slate-300 text-slate-500'
+                      : 'bg-gradient-to-b from-[#1E40AF] to-[#0B1F4D] border-sky-300 text-white hover:brightness-110 active:scale-[0.97]'
+                }`}
+              >
+                {isTransmitting ? (
+                  <Mic className="w-12 h-12 animate-pulse" />
+                ) : !isOnline ? (
+                  <MicOff className="w-12 h-12" />
+                ) : talkMode === 'lock' ? (
+                  <Lock className="w-11 h-11" />
+                ) : (
+                  <Mic className="w-12 h-12" />
+                )}
+
+                <span className="font-display font-extrabold text-sm tracking-wide uppercase">
+                  {isTransmitting
+                    ? talkMode === 'lock'
+                      ? 'BERHENTI'
+                      : 'TX ON AIR'
+                    : isSendingAudio
+                      ? 'MENUTUP...'
+                      : !isOnline
+                        ? 'OFFLINE'
+                        : talkMode === 'lock'
+                          ? 'MULAI BICARA'
+                          : 'TAHAN BICARA'}
+                </span>
+
+                <span className="font-mono text-xs opacity-90 tabular-nums">
+                  {isTransmitting
+                    ? formatTxTimer(txElapsedMs)
+                    : activeChannel?.code ?? 'CH 01'}
+                </span>
+              </button>
+
+              {/* Live Mic Audio Level Bar */}
+              <div className="w-full max-w-xs space-y-1">
+                <div className="h-2.5 w-full rounded-full bg-slate-100 border border-slate-200 overflow-hidden">
+                  <div
+                    className={`h-full transition-all duration-75 ${
+                      isTransmitting ? 'bg-red-600' : 'bg-slate-300'
+                    }`}
+                    style={{width: `${isTransmitting ? Math.max(8, Math.round(micLevel * 100)) : 0}%`}}
+                  />
+                </div>
+                <div className="flex items-center justify-between text-[10px] font-mono text-slate-500">
+                  <span>MIC LEVEL</span>
+                  <span>{isTransmitting ? `${Math.round(micLevel * 100)}%` : 'IDLE'}</span>
+                </div>
+              </div>
+
+              {isTransmitting && (
+                <button
+                  type="button"
+                  onClick={onCancelTransmit}
+                  className="px-4 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-xs font-semibold text-slate-700 cursor-pointer"
+                >
+                  Batal Transmisi
+                </button>
+              )}
+            </div>
+
+            {/* Physical Headset Hint */}
+            {headsetPttEnabled && (
+              <div className="rounded-xl bg-blue-50/70 border border-blue-200 px-3.5 py-2.5 flex items-start gap-2.5 text-[11px] text-blue-950">
+                <Headphones className="w-4 h-4 text-[#1E40AF] shrink-0 mt-0.5" />
+                <p className="leading-relaxed">
+                  <strong>Kontrol Headset Aktif:</strong> tahan tombol fisik on/off pada headset
+                  saat berbicara lalu lepas untuk mengirim (untuk headset Bluetooth standar, tekan
+                  1× mulai bicara dan 1× lagi untuk mengirim).
+                </p>
+              </div>
+            )}
           </div>
-        </section>
+        </div>
       </div>
     </div>
   );

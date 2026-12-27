@@ -111,8 +111,7 @@ export const CommandHeader: React.FC<CommandHeaderProps> = ({
         ? {label: 'OFFLINE', color: 'text-amber-800', dot: 'bg-amber-600'}
         : {label: 'DIHENTIKAN', color: 'text-slate-600', dot: 'bg-slate-500'};
 
-  const isBusyByOther = Boolean(pttRemoteSpeakerName) && !isPttTransmitting;
-  const canStartTx = isOnline && !isPttSending && !isBusyByOther;
+  const canStartTx = isOnline && !isPttSending;
 
   const handleQuickPttPointerDown = useCallback(
     (e: React.PointerEvent<HTMLButtonElement>) => {
@@ -154,7 +153,7 @@ export const CommandHeader: React.FC<CommandHeaderProps> = ({
     if (isPttTransmitting) {
       void onStopPttTransmitAndSend();
     } else if (canStartTx) {
-      void onStartPttTransmit();
+      void onStartPttTransmit().catch(() => {});
     }
   }, [pttTalkMode, isPttTransmitting, canStartTx, onStartPttTransmit, onStopPttTransmitAndSend]);
 
@@ -175,11 +174,9 @@ export const CommandHeader: React.FC<CommandHeaderProps> = ({
         : `TX ${formatMiniTimer(pttElapsedMs)}`
       : isPttSending
         ? 'Kirim...'
-        : isBusyByOther
-          ? 'Sibuk'
-          : pttTalkMode === 'lock'
-            ? `PTT ${pttChannelCode}`
-            : `PTT ${pttChannelCode}`;
+        : isRxLive
+          ? `RX · ${pttChannelCode}`
+          : `PTT ${pttChannelCode}`;
 
     return (
       <button
@@ -205,7 +202,7 @@ export const CommandHeader: React.FC<CommandHeaderProps> = ({
       >
         {isPttTransmitting ? (
           <Mic className="w-3.5 h-3.5 shrink-0 animate-pulse" />
-        ) : !isOnline || isBusyByOther ? (
+        ) : !isOnline ? (
           <MicOff className="w-3.5 h-3.5 shrink-0" />
         ) : pttTalkMode === 'lock' ? (
           <Lock className="w-3 h-3 shrink-0" />

@@ -22,8 +22,15 @@ export default defineConfig(() => {
         configureServer(server) {
           server.middlewares.use('/version.json', (_req, res) => {
             res.setHeader('Content-Type', 'application/json; charset=utf-8');
-            res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-            res.end(JSON.stringify({buildId: APP_BUILD_ID}));
+            res.setHeader(
+              'Cache-Control',
+              'no-store, no-cache, must-revalidate, proxy-revalidate',
+            );
+            res.setHeader('Pragma', 'no-cache');
+            res.setHeader('Expires', '0');
+            res.end(
+              JSON.stringify({buildId: APP_BUILD_ID, builtAt: new Date().toISOString()}),
+            );
           });
         },
         closeBundle(error?: Error): void {
@@ -32,7 +39,7 @@ export default defineConfig(() => {
           if (fs.existsSync(distDir)) {
             fs.writeFileSync(
               path.join(distDir, 'version.json'),
-              JSON.stringify({buildId: APP_BUILD_ID}),
+              JSON.stringify({buildId: APP_BUILD_ID, builtAt: new Date().toISOString()}),
               'utf-8',
             );
           }
@@ -85,11 +92,20 @@ export default defineConfig(() => {
           skipWaiting: true,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
           globIgnores: ['**/version.json'],
+          navigateFallbackDenylist: [/^\/version\.json/i, /^\/sw\.js$/i, /^\/manifest\.webmanifest$/i],
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           runtimeCaching: [
             {
               urlPattern: /\/version\.json(\?.*)?$/i,
               handler: 'NetworkOnly',
+            },
+            {
+              urlPattern: /\/manifest\.webmanifest(\?.*)?$/i,
+              handler: 'NetworkFirst',
+              options: {
+                cacheName: 'pwa-manifest-cache',
+                networkTimeoutSeconds: 3,
+              },
             },
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,

@@ -60,12 +60,16 @@ import {
 import {
   ActiveLiveMicStreamer,
   AudioPlaybackHandle,
+  DEFAULT_VOLUME_BOOST,
   LiveVoiceChunk,
   LiveVoiceStreamPlayer,
+  MAX_VOLUME_BOOST,
   playBase64Audio,
   playRogerBeep,
   playRxStartTone,
   playTxStartTone,
+  recoverPlaybackAudio,
+  setMasterRadioVolume,
   startLiveMicStream,
   unlockRadioAudio,
 } from './lib/intercomAudio';
@@ -94,7 +98,12 @@ import {AdaptiveNav} from './components/AdaptiveNav';
 import {CommandHeader} from './components/CommandHeader';
 import {DashboardView} from './components/DashboardView';
 import {EmployeeStatusFilter, EmployeesView} from './components/EmployeesView';
-import {IncomingIntercomBanner, IntercomTalkMode, IntercomView} from './components/IntercomView';
+import {
+  ActiveChannelBroadcast,
+  IncomingIntercomBanner,
+  IntercomTalkMode,
+  IntercomView,
+} from './components/IntercomView';
 import {ApprovalNotificationBanner, ApprovalView} from './components/ApprovalView';
 import {FieldCheckinModal} from './components/FieldCheckinModal';
 import {UniqueLogModal} from './components/UniqueLogModal';
@@ -133,7 +142,7 @@ function readStoredVolume(key: string, fallback: number): number {
     if (raw === null) return fallback;
     const num = Number(raw);
     if (!Number.isFinite(num)) return fallback;
-    return Math.max(0, Math.min(1, num));
+    return Math.max(0, Math.min(MAX_VOLUME_BOOST, num));
   } catch {
     return fallback;
   }
@@ -260,27 +269,30 @@ function EvacuationAppContent() {
     return saved === 'lock' ? 'lock' : 'ptt';
   });
   const [intercomVolume, setIntercomVolume] = useState<number>(() =>
-    readStoredVolume(INTERCOM_VOLUME_KEY, 0.9),
+    readStoredVolume(INTERCOM_VOLUME_KEY, DEFAULT_VOLUME_BOOST),
   );
   const [isTransmitting, setIsTransmitting] = useState(false);
   const [isSendingAudio, setIsSendingAudio] = useState(false);
   const [micLevel, setMicLevel] = useState(0);
   const [txElapsedMs, setTxElapsedMs] = useState(0);
-  const [audioNeedsUnlock, setAudioNeedsUnlock] = useState(false);
-  const [playingSpeakerName, setPlayingSpeakerName] = useState<string | null>(null);
+  const [playingSpeakersByChannel, setPlayingSpeakersByChannel] = useState<Record<string, string>>(
+    {},
+  );
   const [intercomError, setIntercomError] = useState<string | null>(null);
 
   const activeStreamerRef = useRef<ActiveLiveMicStreamer | null>(null);
-  const liveStreamPlayerRef = useRef<LiveVoiceStreamPlayer | null>(null);
-  const pendingUlawPacketsRef = useRef<Array<{base64: string; senderName: string}>>([]);
+  const playersByChannelRef = useRef<Map<string, LiveVoiceStreamPlayer>>(new Map());
+  const pendingUlawPacketsRef = useRef<
+    Array<{channelId: string; base64: string; senderName: string}>
+  >([]);
   const headsetPttControllerRef = useRef<HeadsetPttController | null>(null);
   const txChannelRef = useRef<string | null>(null);
   const txStartingRef = useRef(false);
-  const playbackQueueRef = useRef<IntercomTransmissionDoc[]>([]);
+  const playbackQueueRef = useRef<Array<{channelId: string; tx: IntercomTransmissionDoc}>>([]);
   const currentPlaybackRef = useRef<AudioPlaybackHandle | null>(null);
   const isPlayingAudioRef = useRef(false);
-  const seenTxIdsRef = useRef<Set<string>>(new Set());
-  const txBootstrappedChannelRef = useRef<string | null>(null);
+  const seenTxIdsByChannelRef = useRef<Map<string, Set<string>>>(new Map());
+  const bootstrappedChannelsRef = useRef<Set<string>>(new Set());
   const speakerEnabledRef = useRef(intercomSpeakerEnabled);
   const rogerBeepRef = useRef(intercomRogerBeep);
   const volumeRef = useRef(intercomVolume);
@@ -664,49 +676,67 @@ function EvacuationAppContent() {
     syncFromGoogleSheets,
   ]);
 
-  // 9. Global Handy Talky Intercom: Live Real-Time Stream Receiver & Legacy Fallback Queue
-  const getOrCreateLiveStreamPlayer = useCallback((): LiveVoiceStreamPlayer => {
-    if (!liveStreamPlayerRef.current) {
-      liveStreamPlayerRef.current = new LiveVoiceStreamPlayer({
-        onStateChange: (speaker) => setPlayingSpeakerName(speaker),
-        onNeedsUnlock: () => setAudioNeedsUnlock(true),
+  // 9. Global Handy Talky Intercom: Multi-Channel Live Stream Receivers & Boosted Master Bus
+  const getOrCreateChannelPlayer = useCallback((channelId: string): LiveVoiceStreamPlayer => {
+    let player = playersByChannelRef.current.get(channelId);
+    if (!player) {
+      player = new LiveVoiceStreamPlayer({
+        onStateChange: (speaker) => {
+          setPlayingSpeakersByChannel((prev) => {
+            if (!speaker) {
+              if (!(channelId in prev)) return prev;
+              const next = {...prev};
+              delete next[channelId];
+              return next;
+            }
+            if (prev[channelId] === speaker) return prev;
+            return {...prev, [channelId]: speaker};
+          });
+        },
       });
+      playersByChannelRef.current.set(channelId, player);
     }
-    liveStreamPlayerRef.current.setVolume(volumeRef.current);
-    liveStreamPlayerRef.current.setRogerBeepEnabled(rogerBeepRef.current);
-    return liveStreamPlayerRef.current;
+    player.setRogerBeepEnabled(rogerBeepRef.current);
+    return player;
   }, []);
 
   useEffect(() => {
-    liveStreamPlayerRef.current?.setVolume(intercomVolume);
+    setMasterRadioVolume(intercomVolume);
   }, [intercomVolume]);
 
   useEffect(() => {
-    liveStreamPlayerRef.current?.setRogerBeepEnabled(intercomRogerBeep);
+    for (const player of playersByChannelRef.current.values()) {
+      player.setRogerBeepEnabled(intercomRogerBeep);
+    }
   }, [intercomRogerBeep]);
 
   const stopCurrentAudioPlayback = useCallback(() => {
     playbackQueueRef.current = [];
     pendingUlawPacketsRef.current = [];
-    liveStreamPlayerRef.current?.stop();
+    for (const player of playersByChannelRef.current.values()) {
+      player.stop();
+    }
     if (currentPlaybackRef.current) {
       currentPlaybackRef.current.stop();
       currentPlaybackRef.current = null;
     }
     isPlayingAudioRef.current = false;
-    setPlayingSpeakerName(null);
+    setPlayingSpeakersByChannel({});
   }, []);
 
   const flushPendingUlawPackets = useCallback(() => {
     if (!speakerEnabledRef.current || pendingUlawPacketsRef.current.length === 0) return;
-    const player = getOrCreateLiveStreamPlayer();
     while (pendingUlawPacketsRef.current.length > 0) {
       const next = pendingUlawPacketsRef.current[0];
-      const played = player.enqueueUlawPacket(next);
+      const player = getOrCreateChannelPlayer(next.channelId);
+      const played = player.enqueueUlawPacket({
+        base64: next.base64,
+        senderName: next.senderName,
+      });
       if (!played) break;
       pendingUlawPacketsRef.current.shift();
     }
-  }, [getOrCreateLiveStreamPlayer]);
+  }, [getOrCreateChannelPlayer]);
 
   const drainPlaybackQueue = useCallback(async () => {
     if (isPlayingAudioRef.current) return;
@@ -718,8 +748,9 @@ function EvacuationAppContent() {
 
     try {
       while (playbackQueueRef.current.length > 0 && speakerEnabledRef.current) {
-        const nextTx = playbackQueueRef.current.shift()!;
-        setPlayingSpeakerName(nextTx.senderName);
+        const nextItem = playbackQueueRef.current.shift()!;
+        const {channelId, tx: nextTx} = nextItem;
+        setPlayingSpeakersByChannel((prev) => ({...prev, [channelId]: nextTx.senderName}));
 
         if (rogerBeepRef.current) {
           playRxStartTone(volumeRef.current);
@@ -747,41 +778,33 @@ function EvacuationAppContent() {
             msg.includes("user didn't interact") ||
             msg.includes('interact')
           ) {
-            playbackQueueRef.current.unshift(nextTx);
-            setAudioNeedsUnlock(true);
+            playbackQueueRef.current.unshift(nextItem);
             break;
           }
         } finally {
           currentPlaybackRef.current = null;
+          setPlayingSpeakersByChannel((prev) => {
+            if (!(channelId in prev)) return prev;
+            const next = {...prev};
+            delete next[channelId];
+            return next;
+          });
         }
       }
     } finally {
       isPlayingAudioRef.current = false;
-      setPlayingSpeakerName(null);
     }
   }, []);
 
-  const handleUnlockRadioAudio = useCallback(() => {
-    headsetPttControllerRef.current?.ensureActiveOnGesture();
-    void unlockRadioAudio().then((ok) => {
-      if (ok || playbackQueueRef.current.length > 0 || pendingUlawPacketsRef.current.length > 0) {
-        setAudioNeedsUnlock(false);
-        flushPendingUlawPackets();
-        if (speakerEnabledRef.current && playbackQueueRef.current.length > 0) {
-          void drainPlaybackQueue();
-        }
-      }
-    });
-  }, [drainPlaybackQueue, flushPendingUlawPackets]);
-
-  // Silently unlock Web Audio & bind Headset Media Session on first user interaction
+  // Aggressively auto-unlock & heal Web Audio loudspeaker on interactions & resume events (Pixel-safe)
   useEffect(() => {
     if (!isApprovedMember) return;
-    const onFirstGesture = () => {
+    const ensureSpeakerReady = (healFreeze = false) => {
       headsetPttControllerRef.current?.ensureActiveOnGesture();
-      void unlockRadioAudio().then((unlocked) => {
+      const wakePromise = healFreeze ? recoverPlaybackAudio() : unlockRadioAudio();
+      void wakePromise.then((unlocked) => {
         if (unlocked) {
-          setAudioNeedsUnlock(false);
+          setMasterRadioVolume(volumeRef.current);
           flushPendingUlawPackets();
           if (speakerEnabledRef.current && playbackQueueRef.current.length > 0) {
             void drainPlaybackQueue();
@@ -789,11 +812,31 @@ function EvacuationAppContent() {
         }
       });
     };
-    window.addEventListener('pointerdown', onFirstGesture, {passive: true});
-    window.addEventListener('keydown', onFirstGesture, {passive: true});
+
+    const onGesture = () => ensureSpeakerReady(false);
+    const onResume = () => ensureSpeakerReady(true);
+    const onVisibilityOrFocus = () => {
+      if (document.visibilityState === 'visible') {
+        ensureSpeakerReady(true);
+      }
+    };
+
+    ensureSpeakerReady(false);
+    window.addEventListener('pointerdown', onGesture, {passive: true});
+    window.addEventListener('touchstart', onGesture, {passive: true});
+    window.addEventListener('click', onGesture, {passive: true});
+    window.addEventListener('keydown', onGesture, {passive: true});
+    window.addEventListener('focus', onResume, {passive: true});
+    window.addEventListener('online', onResume, {passive: true});
+    document.addEventListener('visibilitychange', onVisibilityOrFocus);
     return () => {
-      window.removeEventListener('pointerdown', onFirstGesture);
-      window.removeEventListener('keydown', onFirstGesture);
+      window.removeEventListener('pointerdown', onGesture);
+      window.removeEventListener('touchstart', onGesture);
+      window.removeEventListener('click', onGesture);
+      window.removeEventListener('keydown', onGesture);
+      window.removeEventListener('focus', onResume);
+      window.removeEventListener('online', onResume);
+      document.removeEventListener('visibilitychange', onVisibilityOrFocus);
     };
   }, [isApprovedMember, drainPlaybackQueue, flushPendingUlawPackets]);
 
@@ -833,70 +876,131 @@ function EvacuationAppContent() {
     };
   }, [isApprovedMember, user, isOnline, activeIntercomChannelId, stopCurrentAudioPlayback]);
 
-  // 11. Active Channel Real-Time Live Voice Stream & Standby Presence Subscription
+  // 11a. Listen to ALL Active Intercom Channels Simultaneously (All-RX)
+  const allChannelIdsKey = useMemo(
+    () =>
+      intercomChannels
+        .map((c) => c.id)
+        .sort()
+        .join(','),
+    [intercomChannels],
+  );
+
+  useEffect(() => {
+    if (!isApprovedMember || !user) {
+      bootstrappedChannelsRef.current.clear();
+      seenTxIdsByChannelRef.current.clear();
+      return;
+    }
+
+    const channelIds = allChannelIdsKey
+      ? allChannelIdsKey.split(',').filter(Boolean)
+      : DEFAULT_INTERCOM_CHANNELS.map((c) => c.id);
+
+    if (channelIds.length === 0) return;
+
+    const unsubs: Array<() => void> = [];
+
+    for (const channelId of channelIds) {
+      bootstrappedChannelsRef.current.delete(channelId);
+      const seenSet = new Set<string>();
+      seenTxIdsByChannelRef.current.set(channelId, seenSet);
+
+      let maxServerMs = 0;
+      const unsub = subscribeChannelTransmissions(
+        channelId,
+        (list, isInitial) => {
+          if (isInitial || !bootstrappedChannelsRef.current.has(channelId)) {
+            // Skip historical entries & anchor server clock baseline (immune to device clock skew)
+            for (const tx of list) {
+              seenSet.add(tx.id);
+              if (tx.createdAtMs > maxServerMs) maxServerMs = tx.createdAtMs;
+            }
+            bootstrappedChannelsRef.current.add(channelId);
+            return;
+          }
+
+          for (const tx of list) {
+            if (tx.createdAtMs > maxServerMs) maxServerMs = tx.createdAtMs;
+          }
+
+          const freshIncoming = list
+            .filter((tx) => !seenSet.has(tx.id))
+            .sort((a, b) => {
+              // Preserve exact sequence order inside the same stream even when timestamps tie
+              const aPrefix = a.id.slice(0, a.id.lastIndexOf('_'));
+              const bPrefix = b.id.slice(0, b.id.lastIndexOf('_'));
+              if (aPrefix && aPrefix === bPrefix) {
+                return a.id.localeCompare(b.id);
+              }
+              if (a.createdAtMs !== b.createdAtMs) return a.createdAtMs - b.createdAtMs;
+              return a.id.localeCompare(b.id);
+            });
+
+          const livePlayer = getOrCreateChannelPlayer(channelId);
+
+          for (const tx of freshIncoming) {
+            seenSet.add(tx.id);
+            // Bound memory for long multi-hour sessions
+            if (seenSet.size > 400) {
+              const oldest = seenSet.values().next().value;
+              if (oldest) seenSet.delete(oldest);
+            }
+            // Only skip truly stale backlog (>10s behind server clock, immune to phone clock skew)
+            if (maxServerMs > 0 && maxServerMs - tx.createdAtMs > 10_000) continue;
+            if (tx.senderUid === user.uid || !speakerEnabledRef.current) continue;
+
+            if (livePlayer.isUlawMime(tx.mimeType)) {
+              const ok = livePlayer.enqueueUlawPacket({
+                base64: tx.audioBase64,
+                senderName: tx.senderName,
+              });
+              if (!ok) {
+                pendingUlawPacketsRef.current.push({
+                  channelId,
+                  base64: tx.audioBase64,
+                  senderName: tx.senderName,
+                });
+                // Keep latest 10 buffered live packets across channels until AudioContext resumes
+                if (pendingUlawPacketsRef.current.length > 10) {
+                  pendingUlawPacketsRef.current.shift();
+                }
+              }
+            } else {
+              playbackQueueRef.current.push({channelId, tx});
+            }
+          }
+
+          if (playbackQueueRef.current.length > 0 && speakerEnabledRef.current) {
+            void drainPlaybackQueue();
+          }
+        },
+        () => {
+          // Logged by handleFirestoreError
+        },
+      );
+
+      unsubs.push(unsub);
+    }
+
+    return () => {
+      for (const unsub of unsubs) {
+        unsub();
+      }
+    };
+  }, [
+    isApprovedMember,
+    user,
+    allChannelIdsKey,
+    drainPlaybackQueue,
+    getOrCreateChannelPlayer,
+  ]);
+
+  // 11b. Active TX Channel Standby Presence Subscription & Heartbeat
   useEffect(() => {
     if (!isApprovedMember || !user || !activeIntercomChannelId) return;
 
     const channelId = activeIntercomChannelId;
-    txBootstrappedChannelRef.current = null;
-    seenTxIdsRef.current = new Set();
-    stopCurrentAudioPlayback();
-
-    const unsubTx = subscribeChannelTransmissions(
-      channelId,
-      (list) => {
-        if (txBootstrappedChannelRef.current !== channelId) {
-          // Skip historical entries so only live real-time incoming voice plays
-          list.forEach((tx) => seenTxIdsRef.current.add(tx.id));
-          txBootstrappedChannelRef.current = channelId;
-          return;
-        }
-
-        const nowMs = Date.now();
-        const freshIncoming = list
-          .filter((tx) => !seenTxIdsRef.current.has(tx.id))
-          .sort((a, b) => {
-            if (a.createdAtMs !== b.createdAtMs) return a.createdAtMs - b.createdAtMs;
-            return a.id.localeCompare(b.id);
-          });
-
-        const livePlayer = getOrCreateLiveStreamPlayer();
-
-        for (const tx of freshIncoming) {
-          seenTxIdsRef.current.add(tx.id);
-          // Ignore stale packets (>12s old) so reconnecting devices only hear live speech
-          if (nowMs - tx.createdAtMs > 12_000) continue;
-          if (tx.senderUid === user.uid || !speakerEnabledRef.current) continue;
-
-          if (livePlayer.isUlawMime(tx.mimeType)) {
-            const ok = livePlayer.enqueueUlawPacket({
-              base64: tx.audioBase64,
-              senderName: tx.senderName,
-            });
-            if (!ok) {
-              pendingUlawPacketsRef.current.push({
-                base64: tx.audioBase64,
-                senderName: tx.senderName,
-              });
-              // Keep only latest 6 buffered live packets (~2.4s) while waiting for speaker unlock
-              if (pendingUlawPacketsRef.current.length > 6) {
-                pendingUlawPacketsRef.current.shift();
-              }
-            }
-          } else {
-            playbackQueueRef.current.push(tx);
-          }
-        }
-
-        if (playbackQueueRef.current.length > 0 && speakerEnabledRef.current) {
-          void drainPlaybackQueue();
-        }
-      },
-      () => {
-        // Logged by handleFirestoreError
-      },
-    );
-
     const unsubListeners = subscribeChannelListeners(
       channelId,
       (list) => setIntercomListeners(list),
@@ -920,23 +1024,14 @@ function EvacuationAppContent() {
     window.addEventListener('beforeunload', handleBeforeUnload);
 
     return () => {
-      unsubTx();
       unsubListeners();
       window.clearInterval(heartbeatTimer);
       window.removeEventListener('beforeunload', handleBeforeUnload);
       void removeChannelListener({channelId, uid: user.uid});
     };
-  }, [
-    isApprovedMember,
-    user,
-    activeIntercomChannelId,
-    isOnline,
-    drainPlaybackQueue,
-    stopCurrentAudioPlayback,
-    getOrCreateLiveStreamPlayer,
-  ]);
+  }, [isApprovedMember, user, activeIntercomChannelId, isOnline]);
 
-  // Immediately stream each ~400ms live voice chunk to Firestore while user is talking
+  // Immediately stream each 150ms (80ms first burst) live voice chunk to Firestore
   const publishLiveVoiceChunk = useCallback(
     (channelId: string, chunk: LiveVoiceChunk) => {
       if (!user) return;
@@ -961,12 +1056,13 @@ function EvacuationAppContent() {
     if (!user || !isOnline || activeStreamerRef.current || txStartingRef.current) return;
     txStartingRef.current = true;
     setIntercomError(null);
+    headsetPttControllerRef.current?.setAudioBusy(true);
     stopCurrentAudioPlayback();
 
     const channelId = activeIntercomChannelId;
     try {
       await unlockRadioAudio();
-      setAudioNeedsUnlock(false);
+      setMasterRadioVolume(volumeRef.current);
 
       const streamer = await startLiveMicStream({
         onChunk: (chunk) => {
@@ -996,6 +1092,8 @@ function EvacuationAppContent() {
       }
       void acquireChannelFloor({channelId, user});
     } catch (err) {
+      headsetPttControllerRef.current?.setAudioBusy(false);
+      void recoverPlaybackAudio();
       const msg =
         err instanceof Error ? err.message : 'Tidak dapat memulai mikrofon untuk siaran real-time.';
       setIntercomError(msg);
@@ -1033,8 +1131,14 @@ function EvacuationAppContent() {
     } finally {
       setIsSendingAudio(false);
       void releaseChannelFloor(channelId);
+      void recoverPlaybackAudio().then((ok) => {
+        if (ok) {
+          setMasterRadioVolume(volumeRef.current);
+          flushPendingUlawPackets();
+        }
+      });
     }
-  }, [activeIntercomChannelId]);
+  }, [activeIntercomChannelId, flushPendingUlawPackets]);
 
   const handleCancelIntercomTransmit = useCallback(() => {
     const streamer = activeStreamerRef.current;
@@ -1046,12 +1150,19 @@ function EvacuationAppContent() {
     setTxElapsedMs(0);
     streamer?.cancel();
     void releaseChannelFloor(channelId);
-  }, [activeIntercomChannelId]);
+    void recoverPlaybackAudio().then((ok) => {
+      if (ok) {
+        setMasterRadioVolume(volumeRef.current);
+        flushPendingUlawPackets();
+      }
+    });
+  }, [activeIntercomChannelId, flushPendingUlawPackets]);
 
   const handleSelectIntercomChannel = useCallback((channelId: string) => {
     if (activeStreamerRef.current) return;
     setActiveIntercomChannelId(channelId);
     setIntercomError(null);
+    void unlockRadioAudio();
     try {
       window.localStorage.setItem(INTERCOM_CHANNEL_KEY, channelId);
     } catch {
@@ -1116,8 +1227,9 @@ function EvacuationAppContent() {
   }, [showToast]);
 
   const handleChangeIntercomVolume = useCallback((vol: number) => {
-    const clamped = Math.max(0, Math.min(1, vol));
+    const clamped = Math.max(0, Math.min(MAX_VOLUME_BOOST, vol));
     setIntercomVolume(clamped);
+    setMasterRadioVolume(clamped);
     try {
       window.localStorage.setItem(INTERCOM_VOLUME_KEY, String(clamped));
     } catch {
@@ -1185,14 +1297,49 @@ function EvacuationAppContent() {
     );
   }, [activeIntercomChannel, user]);
 
-  const intercomLiveActive = Boolean(activeRemoteSpeakerName || playingSpeakerName);
+  const liveBroadcasts = useMemo<ActiveChannelBroadcast[]>(() => {
+    const byId = new Map<string, ActiveChannelBroadcast>();
+    for (const [channelId, speakerName] of Object.entries(playingSpeakersByChannel)) {
+      const ch = intercomChannels.find((c) => c.id === channelId);
+      byId.set(channelId, {
+        channelId,
+        channelCode: ch?.code ?? 'CH',
+        channelName: ch?.name ?? 'Interkom',
+        speakerName,
+      });
+    }
+    if (user) {
+      for (const ch of intercomChannels) {
+        if (byId.has(ch.id)) continue;
+        if (isChannelSpeakerActive(ch) && ch.activeSpeakerUid !== user.uid) {
+          byId.set(ch.id, {
+            channelId: ch.id,
+            channelCode: ch.code,
+            channelName: ch.name,
+            speakerName: ch.activeSpeakerName ?? ch.activeSpeakerEmail ?? 'Anggota',
+          });
+        }
+      }
+    }
+    return Array.from(byId.values());
+  }, [playingSpeakersByChannel, intercomChannels, user]);
+
+  const intercomLiveActive = liveBroadcasts.length > 0 || Boolean(activeRemoteSpeakerName);
 
   // Prevent automatic PWA update reload from cutting off an active voice transmission
   useEffect(() => {
     setPwaAutoUpdateBusy(isTransmitting || isSendingAudio);
   }, [isTransmitting, isSendingAudio]);
 
-  // 12. Global Physical Headset On/Off Button PTT Controller
+  // Yield silent MediaSession <audio> focus during live RX or TX to fix Pixel audio dropouts
+  const hasActiveRxAudio = Object.keys(playingSpeakersByChannel).length > 0;
+  useEffect(() => {
+    headsetPttControllerRef.current?.setAudioBusy(
+      isTransmitting || isSendingAudio || hasActiveRxAudio,
+    );
+  }, [isTransmitting, isSendingAudio, hasActiveRxAudio]);
+
+  // 12. Global Physical Headset On/Off Button PTT Controller (open access on any active channel)
   useEffect(() => {
     if (!isApprovedMember || !user || !headsetPttEnabled) {
       headsetPttControllerRef.current?.disable();
@@ -1201,8 +1348,7 @@ function EvacuationAppContent() {
 
     const callbacks = {
       isTransmitting: () => Boolean(activeStreamerRef.current),
-      canStartTransmit: () =>
-        isOnline && !isSendingAudio && !Boolean(activeRemoteSpeakerName),
+      canStartTransmit: () => isOnline && !isSendingAudio,
       onStartTransmit: handleStartIntercomTransmit,
       onStopTransmitAndSend: handleStopIntercomTransmitAndSend,
     };
@@ -1228,7 +1374,6 @@ function EvacuationAppContent() {
     headsetPttEnabled,
     isOnline,
     isSendingAudio,
-    activeRemoteSpeakerName,
     activeIntercomChannel,
     handleStartIntercomTransmit,
     handleStopIntercomTransmitAndSend,
@@ -1756,7 +1901,11 @@ function EvacuationAppContent() {
           isPttSending={isSendingAudio}
           pttElapsedMs={txElapsedMs}
           pttRemoteSpeakerName={activeRemoteSpeakerName}
-          pttPlayingSpeakerName={playingSpeakerName}
+          pttPlayingSpeakerName={
+            playingSpeakersByChannel[activeIntercomChannelId] ??
+            liveBroadcasts[0]?.speakerName ??
+            null
+          }
           headsetPttEnabled={headsetPttEnabled}
           onChangeInterval={(sec) => void handleChangeInterval(sec)}
           onTogglePolling={() => setPollingEnabled((v) => !v)}
@@ -1785,14 +1934,11 @@ function EvacuationAppContent() {
           )}
 
           <IncomingIntercomBanner
-            activeChannel={activeIntercomChannel}
-            remoteSpeakerName={activeRemoteSpeakerName}
-            playingSpeakerName={playingSpeakerName}
+            liveBroadcasts={liveBroadcasts}
             speakerEnabled={intercomSpeakerEnabled}
-            audioNeedsUnlock={audioNeedsUnlock}
             isOnIntercomTab={activeTab === 'interkom'}
-            onUnlockAudio={handleUnlockRadioAudio}
-            onToggleSpeaker={handleToggleIntercomSpeaker}
+            activeChannelId={activeIntercomChannelId}
+            onSelectChannel={handleSelectIntercomChannel}
             onOpenIntercomTab={() => setActiveTab('interkom')}
           />
 
@@ -1848,8 +1994,7 @@ function EvacuationAppContent() {
               rogerBeepEnabled={intercomRogerBeep}
               headsetPttEnabled={headsetPttEnabled}
               volume={intercomVolume}
-              audioNeedsUnlock={audioNeedsUnlock}
-              playingSpeakerName={playingSpeakerName}
+              playingSpeakersByChannel={playingSpeakersByChannel}
               intercomError={intercomError}
               onSelectChannel={handleSelectIntercomChannel}
               onChangeTalkMode={handleChangeIntercomTalkMode}
@@ -1857,7 +2002,6 @@ function EvacuationAppContent() {
               onToggleRogerBeep={handleToggleIntercomRogerBeep}
               onToggleHeadsetPtt={handleToggleHeadsetPtt}
               onChangeVolume={handleChangeIntercomVolume}
-              onUnlockAudio={handleUnlockRadioAudio}
               onStartTransmit={handleStartIntercomTransmit}
               onStopTransmitAndSend={handleStopIntercomTransmitAndSend}
               onCancelTransmit={handleCancelIntercomTransmit}

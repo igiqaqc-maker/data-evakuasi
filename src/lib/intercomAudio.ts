@@ -1,17 +1,473 @@
-export const MAX_TX_DURATION_MS = 60_000;
-export const LIVE_SAMPLE_RATE = 8000;
-export const LIVE_CHUNK_SAMPLES = 3200; // 400 ms per real-time voice packet (~4.3 KB base64)
-export const MIN_FINAL_CHUNK_SAMPLES = 800; // 100 ms minimum trailing flush
+/**
+ * Ultra-Low-Latency Real-Time Handy Talky Audio Engine
+ * (Pure TypeScript + Web Audio API + Google Pixel Loudspeaker Reliability)
+ *
+ * Key optimizations:
+ * - Fast TX streaming: 80ms opening burst + 150ms steady-state G.711 μ-law 8kHz packets
+ *   with 1024-sample ScriptProcessor capture (~21ms @ 48kHz) for near-instant delivery.
+ * - Isolated TX/RX AudioContexts: microphone capture runs on a dedicated micAudioCtx
+ *   that closes immediately on TX end, preventing Google Pixel / Android Chrome from
+ *   trapping loudspeaker output inside quiet MODE_IN_COMMUNICATION (earpiece) routing.
+ * - Hardware-safe Pixel RX recovery: detects suspended/interrupted or frozen currentTime
+ *   on playbackAudioCtx and rebuilds the AudioContext + master boosted bus seamlessly.
+ * - Boosted WAV <audio> fallback: if Web Audio is temporarily suspended by mobile OS,
+ *   incoming μ-law packets play directly via soft-limited PCM WAV <audio> on STREAM_MUSIC
+ *   loudspeaker instead of dropping words silently.
+ * - High-output Speaker Booster: up to 300% gain (3.0x) routed through a 190Hz high-pass
+ *   voice-clarity filter + DynamicsCompressorNode anti-clipping limiter.
+ */
+
 export const ULAW_MIME_TYPE = 'audio/ulaw;rate=8000';
+export const TARGET_SAMPLE_RATE = 8000;
+export const FIRST_CHUNK_SAMPLES = 640; // 80ms opening burst @ 8kHz for instant first syllable
+export const CHUNK_SAMPLES = 1200; // 150ms steady-state packets @ 8kHz (was 400ms)
+export const MAX_TX_DURATION_MS = 60_000; // 60s continuous talk safety cap
 export const MAX_AUDIO_BASE64_CHARS = 740_000;
+export const MAX_VOLUME_BOOST = 3.0; // 300% speaker volume boost
+export const DEFAULT_VOLUME_BOOST = 2.0; // 200% loud default for field clarity
+
+// Dedicated RX loudspeaker context (never touched by getUserMedia / mic capture)
+let playbackAudioCtx: AudioContext | null = null;
+let masterBoostGain: GainNode | null = null;
+let masterCompressor: DynamicsCompressorNode | null = null;
+let masterHighPass: BiquadFilterNode | null = null;
+let masterVolume = DEFAULT_VOLUME_BOOST;
+let stateChangeBound = false;
+let deviceChangeBound = false;
+let lastObservedTime = -1;
+let lastObservedWallMs = 0;
+
+/** Hints mobile OS to prefer the main loudspeaker (STREAM_MUSIC / playback) over earpiece. */
+function preferLoudspeakerAudioSession(): void {
+  try {
+    const nav = navigator as unknown as {
+      audioSession?: {type?: string};
+    };
+    if (nav?.audioSession && typeof nav.audioSession === 'object') {
+      nav.audioSession.type = 'playback';
+    }
+  } catch {
+    // Unsupported browser — ignore safely
+  }
+}
+
+function getAudioContextCtor(): typeof AudioContext | null {
+  if (typeof window === 'undefined') return null;
+  return (
+    window.AudioContext ||
+    (window as unknown as {webkitAudioContext?: typeof AudioContext}).webkitAudioContext ||
+    null
+  );
+}
+
+function resetPlaybackBusRefs(): void {
+  try {
+    masterHighPass?.disconnect();
+    masterBoostGain?.disconnect();
+    masterCompressor?.disconnect();
+  } catch {
+    // Ignore disconnect races
+  }
+  masterHighPass = null;
+  masterBoostGain = null;
+  masterCompressor = null;
+}
+
+function createFreshPlaybackContext(): AudioContext | null {
+  const AudioCtx = getAudioContextCtor();
+  if (!AudioCtx) return null;
+  preferLoudspeakerAudioSession();
+  try {
+    // Use 'playback' latencyHint on Android/Pixel for rock-solid hardware loudspeaker routing
+    return new AudioCtx({latencyHint: 'playback'});
+  } catch {
+    try {
+      return new AudioCtx();
+    } catch {
+      return null;
+    }
+  }
+}
+
+function destroyPlaybackContext(): void {
+  resetPlaybackBusRefs();
+  if (playbackAudioCtx) {
+    const old = playbackAudioCtx;
+    playbackAudioCtx = null;
+    stateChangeBound = false;
+    lastObservedTime = -1;
+    lastObservedWallMs = 0;
+    try {
+      void old.close().catch(() => {});
+    } catch {
+      // Ignore
+    }
+  }
+}
+
+function bindContextListeners(ctx: AudioContext): void {
+  if (!stateChangeBound) {
+    stateChangeBound = true;
+    ctx.addEventListener('statechange', () => {
+      if (playbackAudioCtx !== ctx) return;
+      const st = ctx.state as string;
+      if (st === 'suspended' || st === 'interrupted') {
+        void ctx.resume().catch(() => {});
+      }
+    });
+  }
+  if (
+    !deviceChangeBound &&
+    typeof navigator !== 'undefined' &&
+    navigator.mediaDevices?.addEventListener
+  ) {
+    deviceChangeBound = true;
+    try {
+      navigator.mediaDevices.addEventListener('devicechange', () => {
+        // Re-verify loudspeaker output when Bluetooth/wired headset plugs or unplugs
+        void recoverPlaybackAudio();
+      });
+    } catch {
+      // Ignore unsupported devicechange
+    }
+  }
+}
+
+function getPlaybackAudioContext(): AudioContext | null {
+  if (typeof window === 'undefined') return null;
+  preferLoudspeakerAudioSession();
+
+  if (playbackAudioCtx) {
+    if ((playbackAudioCtx.state as string) === 'closed') {
+      destroyPlaybackContext();
+    } else if (playbackAudioCtx.state === 'running') {
+      // Detect silent Pixel AudioFlinger freeze where state stays 'running' but clock stops
+      const now = Date.now();
+      if (lastObservedWallMs > 0) {
+        const wallDelta = now - lastObservedWallMs;
+        const audioDelta = playbackAudioCtx.currentTime - lastObservedTime;
+        if (wallDelta > 450 && audioDelta <= 0.001) {
+          destroyPlaybackContext();
+        }
+      }
+      if (playbackAudioCtx) {
+        lastObservedTime = playbackAudioCtx.currentTime;
+        lastObservedWallMs = now;
+      }
+    }
+  }
+
+  if (!playbackAudioCtx) {
+    playbackAudioCtx = createFreshPlaybackContext();
+    if (playbackAudioCtx) {
+      bindContextListeners(playbackAudioCtx);
+      lastObservedTime = playbackAudioCtx.currentTime;
+      lastObservedWallMs = Date.now();
+    }
+  }
+
+  return playbackAudioCtx;
+}
+
+/**
+ * Shared loudspeaker master bus:
+ * source -> HighPass (190Hz voice clarity) -> Boost Gain (0..3.0x) -> DynamicsCompressor -> destination
+ */
+function getMasterOutputBus(ctx: AudioContext): AudioNode {
+  if (!masterHighPass || !masterBoostGain || !masterCompressor) {
+    masterHighPass = ctx.createBiquadFilter();
+    masterHighPass.type = 'highpass';
+    masterHighPass.frequency.value = 190;
+    masterHighPass.Q.value = 0.7;
+
+    masterBoostGain = ctx.createGain();
+    masterBoostGain.gain.value = masterVolume;
+
+    masterCompressor = ctx.createDynamicsCompressor();
+    masterCompressor.threshold.value = -8;
+    masterCompressor.knee.value = 10;
+    masterCompressor.ratio.value = 12;
+    masterCompressor.attack.value = 0.002;
+    masterCompressor.release.value = 0.09;
+
+    masterHighPass.connect(masterBoostGain);
+    masterBoostGain.connect(masterCompressor);
+    masterCompressor.connect(ctx.destination);
+  }
+  return masterHighPass;
+}
+
+export function setMasterRadioVolume(vol: number): void {
+  const clamped = Math.max(
+    0,
+    Math.min(MAX_VOLUME_BOOST, Number.isFinite(vol) ? vol : DEFAULT_VOLUME_BOOST),
+  );
+  masterVolume = clamped;
+  if (masterBoostGain && playbackAudioCtx && (playbackAudioCtx.state as string) !== 'closed') {
+    try {
+      masterBoostGain.gain.setTargetAtTime(clamped, playbackAudioCtx.currentTime, 0.015);
+    } catch {
+      masterBoostGain.gain.value = clamped;
+    }
+  }
+}
+
+export async function unlockRadioAudio(): Promise<boolean> {
+  const ctx = getPlaybackAudioContext();
+  if (!ctx) return false;
+  getMasterOutputBus(ctx);
+  if (ctx.state === 'running') {
+    return true;
+  }
+  try {
+    await ctx.resume();
+    // Play a 1-sample silent buffer to satisfy mobile Safari / Android Chrome unlock heuristics
+    const buf = ctx.createBuffer(1, 1, ctx.sampleRate);
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.connect(ctx.destination);
+    src.onended = () => {
+      try {
+        src.disconnect();
+      } catch {
+        // Ignore
+      }
+    };
+    src.start(0);
+    lastObservedTime = ctx.currentTime;
+    lastObservedWallMs = Date.now();
+    return (ctx.state as AudioContextState) === 'running';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Forces loudspeaker health verification and rebuilds the playback AudioContext if Android/Pixel
+ * left the audio sink stalled or muted after closing the microphone or switching background state.
+ */
+export async function recoverPlaybackAudio(): Promise<boolean> {
+  preferLoudspeakerAudioSession();
+  const ctx = getPlaybackAudioContext();
+  if (!ctx) return false;
+
+  if (ctx.state === 'running') {
+    // Probe whether audio clock actually advances (catches silent Pixel AudioTrack stalls)
+    const t0 = ctx.currentTime;
+    await new Promise((r) => window.setTimeout(r, 90));
+    if (playbackAudioCtx === ctx && ctx.state === 'running' && ctx.currentTime <= t0 + 0.005) {
+      destroyPlaybackContext();
+    }
+  }
+
+  return unlockRadioAudio();
+}
+
+function playBeepSequence(
+  notes: Array<{
+    freq: number;
+    startOffset: number;
+    duration: number;
+    gain: number;
+    type?: OscillatorType;
+  }>,
+  volume: number,
+): void {
+  const ctx = getPlaybackAudioContext();
+  if (!ctx || ctx.state !== 'running' || volume <= 0.01) return;
+  const now = ctx.currentTime;
+  const beepScale = Math.min(1.4, Math.max(0.2, volume));
+  for (const n of notes) {
+    const osc = ctx.createOscillator();
+    const gainNode = ctx.createGain();
+    osc.type = n.type ?? 'sine';
+    osc.frequency.setValueAtTime(n.freq, now + n.startOffset);
+    const peak = Math.max(0.001, Math.min(0.4, n.gain * beepScale));
+    gainNode.gain.setValueAtTime(0.0001, now + n.startOffset);
+    gainNode.gain.exponentialRampToValueAtTime(peak, now + n.startOffset + 0.008);
+    gainNode.gain.exponentialRampToValueAtTime(0.0001, now + n.startOffset + n.duration);
+    osc.connect(gainNode);
+    gainNode.connect(ctx.destination);
+    osc.onended = () => {
+      try {
+        osc.disconnect();
+        gainNode.disconnect();
+      } catch {
+        // Ignore
+      }
+    };
+    osc.start(now + n.startOffset);
+    osc.stop(now + n.startOffset + n.duration + 0.01);
+  }
+}
+
+/** Short HT push-to-talk transmit start chirp */
+export function playTxStartTone(volume = DEFAULT_VOLUME_BOOST): void {
+  playBeepSequence(
+    [
+      {freq: 980, startOffset: 0, duration: 0.038, gain: 0.16, type: 'triangle'},
+      {freq: 1320, startOffset: 0.038, duration: 0.048, gain: 0.18, type: 'triangle'},
+    ],
+    volume,
+  );
+}
+
+/** Subtle squelch-open tone when remote transmission begins */
+export function playRxStartTone(volume = DEFAULT_VOLUME_BOOST): void {
+  playBeepSequence([{freq: 760, startOffset: 0, duration: 0.04, gain: 0.12, type: 'sine'}], volume);
+}
+
+/** Classic Handy Talky Roger Beep ("over") */
+export function playRogerBeep(volume = DEFAULT_VOLUME_BOOST): void {
+  playBeepSequence(
+    [
+      {freq: 1480, startOffset: 0, duration: 0.065, gain: 0.17, type: 'sine'},
+      {freq: 1120, startOffset: 0.07, duration: 0.08, gain: 0.15, type: 'sine'},
+    ],
+    volume,
+  );
+}
+
+export function normalizeAudioMimeType(rawMime: string): string {
+  const cleaned = (rawMime || '').trim().toLowerCase();
+  if (!cleaned.startsWith('audio/')) return ULAW_MIME_TYPE;
+  return cleaned.slice(0, 80);
+}
+
+// --- Pure TS G.711 μ-law Codec ---
+
+const MULAW_BIAS = 0x84;
+const MULAW_CLIP = 32635;
+
+function linearToUlaw(sampleFloat: number): number {
+  // Soft preamp boost + tanh limiter on TX so quiet microphones sound strong & clear
+  const boosted = Math.tanh(sampleFloat * 1.45);
+  const clamped = Math.max(-1, Math.min(1, boosted));
+  let sample = Math.round(clamped * 32767);
+  let sign = 0;
+  if (sample < 0) {
+    sign = 0x80;
+    sample = -sample;
+  }
+  if (sample > MULAW_CLIP) sample = MULAW_CLIP;
+  sample += MULAW_BIAS;
+
+  let exponent = 7;
+  for (let expMask = 0x4000; (sample & expMask) === 0 && exponent > 0; expMask >>= 1) {
+    exponent--;
+  }
+  const mantissa = (sample >> (exponent + 3)) & 0x0f;
+  return ~(sign | (exponent << 4) | mantissa) & 0xff;
+}
+
+const ULAW_DECODE_TABLE = new Float32Array(256);
+for (let i = 0; i < 256; i++) {
+  const mu = ~i & 0xff;
+  const sign = mu & 0x80;
+  const exponent = (mu >> 4) & 0x07;
+  const mantissa = mu & 0x0f;
+  let t = ((mantissa << 3) + MULAW_BIAS) << exponent;
+  t -= MULAW_BIAS;
+  ULAW_DECODE_TABLE[i] = (sign ? -t : t) / 32768;
+}
+
+function uint8ToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const step = 0x8000;
+  for (let i = 0; i < bytes.length; i += step) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + step));
+  }
+  return btoa(binary);
+}
+
+function base64ToUint8(base64: string): Uint8Array {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+/** Builds a soft-limited, volume-boosted 16-bit PCM WAV Blob from float samples (8kHz mono). */
+function createBoostedWavBlob(floatSamples: Float32Array, volumeBoost: number): Blob {
+  const numSamples = floatSamples.length;
+  const buffer = new ArrayBuffer(44 + numSamples * 2);
+  const view = new DataView(buffer);
+  const writeStr = (offset: number, s: string) => {
+    for (let i = 0; i < s.length; i++) view.setUint8(offset + i, s.charCodeAt(i));
+  };
+
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + numSamples * 2, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, 1, true); // mono
+  view.setUint32(24, TARGET_SAMPLE_RATE, true);
+  view.setUint32(28, TARGET_SAMPLE_RATE * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, numSamples * 2, true);
+
+  const gain = Math.max(0.1, Math.min(MAX_VOLUME_BOOST, volumeBoost));
+  for (let i = 0; i < numSamples; i++) {
+    const amplified = Math.tanh(floatSamples[i] * gain);
+    const s = Math.max(-1, Math.min(1, amplified));
+    view.setInt16(44 + i * 2, Math.round(s * 32767), true);
+  }
+
+  return new Blob([buffer], {type: 'audio/wav'});
+}
+
+/**
+ * Downsamples raw microphone PCM (typically 44.1kHz or 48kHz) to 8kHz mono using
+ * box-filter averaging to minimize aliasing distortion on voice frequencies.
+ */
+function downsampleTo8k(input: Float32Array, inputRate: number): Float32Array {
+  if (inputRate === TARGET_SAMPLE_RATE) return input;
+  const ratio = inputRate / TARGET_SAMPLE_RATE;
+  const outLength = Math.floor(input.length / ratio);
+  const output = new Float32Array(outLength);
+  let offsetBuffer = 0;
+  for (let i = 0; i < outLength; i++) {
+    const nextOffsetBuffer = Math.round((i + 1) * ratio);
+    let accum = 0;
+    let count = 0;
+    for (let j = offsetBuffer; j < nextOffsetBuffer && j < input.length; j++) {
+      accum += input[j];
+      count++;
+    }
+    output[i] = count > 0 ? accum / count : 0;
+    offsetBuffer = nextOffsetBuffer;
+  }
+  return output;
+}
+
+function encodeUlawChunk(samples8k: Float32Array): {base64: string; durationMs: number} {
+  const ulawBytes = new Uint8Array(samples8k.length);
+  for (let i = 0; i < samples8k.length; i++) {
+    ulawBytes[i] = linearToUlaw(samples8k[i]);
+  }
+  // Keep durationMs >= 100 to match firestore.rules constraint even on the fast 80ms first burst
+  const durationMs = Math.max(
+    100,
+    Math.min(35_000, Math.round((samples8k.length / TARGET_SAMPLE_RATE) * 1000)),
+  );
+  return {
+    base64: uint8ToBase64(ulawBytes),
+    durationMs,
+  };
+}
 
 export interface LiveVoiceChunk {
-  base64: string;
-  mimeType: string;
-  durationMs: number;
-  seq: number;
   streamId: string;
-  isFinal: boolean;
+  seq: number;
+  mimeType: string;
+  base64: string;
+  durationMs: number;
 }
 
 export interface ActiveLiveMicStreamer {
@@ -19,261 +475,31 @@ export interface ActiveLiveMicStreamer {
   cancel: () => void;
 }
 
-export interface AudioPlaybackHandle {
-  promise: Promise<void>;
-  stop: () => void;
-}
-
-type WebkitAudioWindow = Window &
-  typeof globalThis & {
-    webkitAudioContext?: typeof AudioContext;
-  };
-
-let sharedAudioCtx: AudioContext | null = null;
-
-function getOrCreateAudioContext(): AudioContext | null {
-  if (typeof window === 'undefined') return null;
-  if (sharedAudioCtx) return sharedAudioCtx;
-  const Ctx = window.AudioContext || (window as WebkitAudioWindow).webkitAudioContext;
-  if (!Ctx) return null;
-  try {
-    sharedAudioCtx = new Ctx();
-    return sharedAudioCtx;
-  } catch {
-    return null;
-  }
-}
-
-export function isRadioAudioUnlocked(): boolean {
-  return Boolean(sharedAudioCtx && sharedAudioCtx.state === 'running');
-}
-
-export async function unlockRadioAudio(): Promise<boolean> {
-  const ctx = getOrCreateAudioContext();
-  if (!ctx) return false;
-  try {
-    if (ctx.state === 'suspended') {
-      await ctx.resume();
-    }
-    const buffer = ctx.createBuffer(1, 1, 22050);
-    const source = ctx.createBufferSource();
-    source.buffer = buffer;
-    source.connect(ctx.destination);
-    source.start(0);
-    return ctx.state === 'running';
-  } catch {
-    return false;
-  }
-}
-
-function clampVolume(vol: number): number {
-  if (!Number.isFinite(vol)) return 0.85;
-  return Math.max(0, Math.min(1, vol));
-}
-
-function scheduleToneSequence(
-  notes: Array<{
-    freq: number;
-    durationSec: number;
-    delaySec: number;
-    gain?: number;
-    type?: OscillatorType;
-  }>,
-  volume: number,
-): void {
-  const ctx = getOrCreateAudioContext();
-  if (!ctx || ctx.state !== 'running') return;
-  const masterVol = clampVolume(volume);
-  if (masterVol <= 0.01) return;
-
-  const now = ctx.currentTime;
-  for (const note of notes) {
-    try {
-      const osc = ctx.createOscillator();
-      const gainNode = ctx.createGain();
-      osc.type = note.type ?? 'sine';
-      osc.frequency.setValueAtTime(note.freq, now + note.delaySec);
-
-      const peak = Math.min(0.28, (note.gain ?? 0.16) * masterVol);
-      const start = now + note.delaySec;
-      const end = start + note.durationSec;
-
-      gainNode.gain.setValueAtTime(0.0001, start);
-      gainNode.gain.exponentialRampToValueAtTime(Math.max(0.0005, peak), start + 0.008);
-      gainNode.gain.exponentialRampToValueAtTime(0.0001, end);
-
-      osc.connect(gainNode);
-      gainNode.connect(ctx.destination);
-      osc.start(start);
-      osc.stop(end + 0.01);
-    } catch {
-      // Ignore Web Audio scheduling errors
-    }
-  }
-}
-
-/** Crisp Handy Talky PTT transmit-open chirp */
-export function playTxStartTone(volume = 0.85): void {
-  scheduleToneSequence(
-    [
-      {freq: 1220, durationSec: 0.045, delaySec: 0, gain: 0.15, type: 'triangle'},
-      {freq: 1580, durationSec: 0.06, delaySec: 0.045, gain: 0.17, type: 'triangle'},
-    ],
-    volume,
-  );
-}
-
-/** Gentle squelch-open tone before incoming live voice stream */
-export function playRxStartTone(volume = 0.85): void {
-  scheduleToneSequence(
-    [
-      {freq: 960, durationSec: 0.045, delaySec: 0, gain: 0.12, type: 'sine'},
-      {freq: 1280, durationSec: 0.055, delaySec: 0.045, gain: 0.14, type: 'sine'},
-    ],
-    volume,
-  );
-}
-
-/** Classic Handy Talky roger beep at end of transmission */
-export function playRogerBeep(volume = 0.85): void {
-  scheduleToneSequence(
-    [
-      {freq: 1480, durationSec: 0.055, delaySec: 0, gain: 0.14, type: 'sine'},
-      {freq: 1140, durationSec: 0.075, delaySec: 0.058, gain: 0.14, type: 'sine'},
-    ],
-    volume,
-  );
-}
-
-export function normalizeAudioMimeType(raw?: string): string {
-  const cleaned = (raw ?? '').trim().slice(0, 80);
-  if (cleaned.startsWith('audio/') && cleaned.length >= 5) {
-    return cleaned;
-  }
-  return ULAW_MIME_TYPE;
-}
-
-// ============================================================================
-// G.711 μ-law Codec (8kHz mono telephony / digital radio voice standard)
-// Zero external dependencies, works identically across iOS Safari, Android, Desktop
-// ============================================================================
-
-const ULAW_BIAS = 0x84;
-const ULAW_CLIP = 32635;
-
-function linear16ToUlaw(sampleInt16: number): number {
-  let pcm = sampleInt16;
-  let sign = 0;
-  if (pcm < 0) {
-    sign = 0x80;
-    pcm = -pcm;
-  }
-  if (pcm > ULAW_CLIP) pcm = ULAW_CLIP;
-  pcm += ULAW_BIAS;
-
-  let exponent = 7;
-  for (let expMask = 0x4000; (pcm & expMask) === 0 && exponent > 0; exponent -= 1, expMask >>= 1) {
-    // find highest bit
-  }
-  const mantissa = (pcm >> (exponent + 3)) & 0x0f;
-  const ulawByte = ~(sign | (exponent << 4) | mantissa);
-  return ulawByte & 0xff;
-}
-
-// Precomputed 256-entry lookup table for fast decoding to Float32 [-1, 1]
-const ULAW_DECODE_TABLE = new Float32Array(256);
-for (let i = 0; i < 256; i += 1) {
-  const u = ~i & 0xff;
-  const sign = u & 0x80;
-  const exponent = (u >> 4) & 0x07;
-  const mantissa = u & 0x0f;
-  let t = ((mantissa << 3) + ULAW_BIAS) << exponent;
-  t -= ULAW_BIAS;
-  const int16Val = sign ? -t : t;
-  ULAW_DECODE_TABLE[i] = Math.max(-1, Math.min(1, int16Val / 32768));
-}
-
-function encodeFloatSamplesToUlawBase64(samples: Float32Array): string {
-  const ulaw = new Uint8Array(samples.length);
-  for (let i = 0; i < samples.length; i += 1) {
-    const clamped = Math.max(-1, Math.min(1, samples[i]));
-    const int16 = clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
-    ulaw[i] = linear16ToUlaw(int16);
-  }
-  let binary = '';
-  const chunk = 0x4000;
-  for (let i = 0; i < ulaw.length; i += chunk) {
-    const sub = ulaw.subarray(i, i + chunk);
-    binary += String.fromCharCode(...sub);
-  }
-  return window.btoa(binary);
-}
-
-function decodeUlawBase64ToFloat32(base64: string): Float32Array {
-  const cleaned = base64.replace(/\s+/g, '');
-  const binary = window.atob(cleaned);
-  const out = new Float32Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) {
-    out[i] = ULAW_DECODE_TABLE[binary.charCodeAt(i) & 0xff];
-  }
-  // Smooth 3ms cosine fade at chunk edges (24 samples @ 8kHz) to eliminate clicks/pops
-  const fadeLen = Math.min(24, Math.floor(out.length / 4));
-  for (let i = 0; i < fadeLen; i += 1) {
-    const gain = 0.5 * (1 - Math.cos((Math.PI * i) / fadeLen));
-    out[i] *= gain;
-    out[out.length - 1 - i] *= gain;
-  }
-  return out;
-}
-
-/**
- * Downsamples raw microphone PCM (typically 44.1kHz or 48kHz) to 8kHz mono using
- * box-filter averaging (reduces high-frequency aliasing noise cleanly).
- */
-function downsampleTo8kHz(
-  input: Float32Array,
-  inputRate: number,
-  targetRate: number,
-): Float32Array {
-  if (inputRate <= targetRate) return input;
-  const ratio = inputRate / targetRate;
-  const outLength = Math.floor(input.length / ratio);
-  if (outLength <= 0) return new Float32Array(0);
-  const out = new Float32Array(outLength);
-
-  for (let i = 0; i < outLength; i += 1) {
-    const start = Math.floor(i * ratio);
-    const end = Math.min(input.length, Math.floor((i + 1) * ratio));
-    let sum = 0;
-    const count = Math.max(1, end - start);
-    for (let j = start; j < end; j += 1) {
-      sum += input[j];
-    }
-    out[i] = sum / count;
-  }
-  return out;
-}
-
-/**
- * Starts continuous real-time microphone streaming.
- * Emits live ~400ms G.711 μ-law audio chunks WHILE the speaker is still talking
- * so listeners hear voice live in real time without waiting for PTT release.
- */
-export async function startLiveMicStream(options: {
+export interface StartLiveMicStreamOptions {
   onChunk: (chunk: LiveVoiceChunk) => void;
-  onLevel?: (level0to100: number) => void;
+  onLevel?: (level01: number) => void;
   onElapsed?: (elapsedMs: number) => void;
   onAutoStop?: () => void;
-  maxDurationMs?: number;
-}): Promise<ActiveLiveMicStreamer> {
-  if (
-    typeof navigator === 'undefined' ||
-    !navigator.mediaDevices ||
-    typeof navigator.mediaDevices.getUserMedia !== 'function'
-  ) {
-    throw new Error(
-      'Browser perangkat ini tidak mendukung akses mikrofon (getUserMedia). Gunakan Chrome, Edge, atau Safari versi terbaru melalui HTTPS.',
-    );
+}
+
+function makeStreamId(): string {
+  const ts = Date.now().toString(36);
+  const rand = Math.random().toString(36).slice(2, 6);
+  return `${ts}${rand}`;
+}
+
+/**
+ * Starts ultra-low-latency real-time microphone streaming on an ISOLATED micAudioCtx.
+ * Closing micAudioCtx on stop ensures Android / Google Pixel immediately exits
+ * MODE_IN_COMMUNICATION and restores loud main loudspeaker routing for RX playback.
+ *
+ * Emits an immediate 80ms opening burst, then continuous 150ms G.711 μ-law 8kHz packets.
+ */
+export async function startLiveMicStream(
+  options: StartLiveMicStreamOptions,
+): Promise<ActiveLiveMicStreamer> {
+  if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+    throw new Error('Browser ini tidak mendukung akses mikrofon untuk Interkom PTT.');
   }
 
   let stream: MediaStream;
@@ -286,397 +512,476 @@ export async function startLiveMicStream(options: {
         channelCount: 1,
       },
     });
-  } catch (err: unknown) {
+  } catch (err) {
     const name = (err as {name?: string})?.name ?? '';
     if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
-      throw new Error(
-        'Izin mikrofon ditolak. Aktifkan izin Mikrofon untuk situs ini di pengaturan browser lalu coba lagi.',
-      );
+      throw new Error('Izin mikrofon ditolak. Aktifkan izin mikrofon di browser/perangkat Anda.');
     }
-    if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+    if (name === 'NotFoundError') {
       throw new Error('Mikrofon tidak ditemukan pada perangkat ini.');
     }
-    throw new Error(
-      err instanceof Error
-        ? `Gagal mengakses mikrofon: ${err.message}`
-        : 'Gagal mengakses mikrofon perangkat.',
-    );
+    throw new Error(err instanceof Error ? err.message : 'Gagal mengakses mikrofon.');
   }
 
-  const ctx = getOrCreateAudioContext();
-  if (!ctx) {
+  const AudioCtx = getAudioContextCtor();
+  if (!AudioCtx) {
     stream.getTracks().forEach((t) => t.stop());
-    throw new Error('Web Audio API tidak didukung di browser ini.');
-  }
-  if (ctx.state === 'suspended') {
-    await ctx.resume().catch(() => {});
+    throw new Error('Web Audio API tidak tersedia pada perangkat ini.');
   }
 
-  const source = ctx.createMediaStreamSource(stream);
-  const analyser = ctx.createAnalyser();
+  // Dedicated TX AudioContext (NEVER share with playbackAudioCtx to avoid Pixel earpiece trap!)
+  let micCtx: AudioContext;
+  try {
+    micCtx = new AudioCtx({latencyHint: 'interactive'});
+  } catch {
+    micCtx = new AudioCtx();
+  }
+  if (micCtx.state !== 'running') {
+    await micCtx.resume().catch(() => {});
+  }
+
+  const source = micCtx.createMediaStreamSource(stream);
+  const analyser = micCtx.createAnalyser();
   analyser.fftSize = 256;
-  analyser.smoothingTimeConstant = 0.72;
 
-  // ScriptProcessorNode provides universal live PCM capture on iOS Safari, Android Chrome, and Desktop
-  const processor = ctx.createScriptProcessor(2048, 1, 1);
-  // Silent output sink so ScriptProcessorNode fires onaudioprocess without local mic echo
-  const silentGain = ctx.createGain();
+  // Small 1024-sample buffer (~21ms @ 48kHz) minimizes capture latency dramatically
+  let processor: ScriptProcessorNode;
+  try {
+    processor = micCtx.createScriptProcessor(1024, 1, 1);
+  } catch {
+    processor = micCtx.createScriptProcessor(2048, 1, 1);
+  }
+
+  const silentGain = micCtx.createGain();
   silentGain.gain.value = 0;
 
   source.connect(analyser);
   source.connect(processor);
   processor.connect(silentGain);
-  silentGain.connect(ctx.destination);
+  silentGain.connect(micCtx.destination);
 
-  const streamId = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-  const startedAt = Date.now();
-  const maxDurationMs = Math.min(MAX_TX_DURATION_MS, options.maxDurationMs ?? MAX_TX_DURATION_MS);
-
+  const streamId = makeStreamId();
   let seq = 0;
-  let stopped = false;
-  let sampleRing = new Float32Array(0);
-  let rafId: number | null = null;
+  let closed = false;
+  let cancelled = false;
+  const startedAt = Date.now();
+  const sampleQueue: number[] = [];
 
-  const emitSamples = (samples: Float32Array, isFinal: boolean) => {
-    if (samples.length === 0) return;
-    const durationMs = Math.max(100, Math.min(35_000, Math.round((samples.length / LIVE_SAMPLE_RATE) * 1000)));
-    const base64 = encodeFloatSamplesToUlawBase64(samples);
+  const emitSamples = (arr: number[]) => {
+    if (cancelled || arr.length < 160) return;
+    let floatChunk: Float32Array;
+    if (arr.length < 640) {
+      floatChunk = new Float32Array(640);
+      for (let i = 0; i < arr.length; i++) floatChunk[i] = arr[i];
+    } else {
+      floatChunk = Float32Array.from(arr);
+    }
+    const {base64, durationMs} = encodeUlawChunk(floatChunk);
     if (base64.length < 16 || base64.length > MAX_AUDIO_BASE64_CHARS) return;
-    seq += 1;
     options.onChunk({
-      base64,
-      mimeType: ULAW_MIME_TYPE,
-      durationMs,
-      seq,
       streamId,
-      isFinal,
+      seq: seq++,
+      mimeType: ULAW_MIME_TYPE,
+      base64,
+      durationMs,
     });
   };
 
-  processor.onaudioprocess = (ev) => {
-    if (stopped) return;
-    const raw = ev.inputBuffer.getChannelData(0);
-    const down = downsampleTo8kHz(raw, ctx.sampleRate, LIVE_SAMPLE_RATE);
-    if (down.length === 0) return;
-
-    const merged = new Float32Array(sampleRing.length + down.length);
-    merged.set(sampleRing, 0);
-    merged.set(down, sampleRing.length);
-    sampleRing = merged;
-
-    while (sampleRing.length >= LIVE_CHUNK_SAMPLES) {
-      const slice = sampleRing.subarray(0, LIVE_CHUNK_SAMPLES);
-      sampleRing = sampleRing.slice(LIVE_CHUNK_SAMPLES);
-      emitSamples(slice, false);
+  processor.onaudioprocess = (event: AudioProcessingEvent) => {
+    if (closed || cancelled) return;
+    const rawPcm = event.inputBuffer.getChannelData(0);
+    const pcm8k = downsampleTo8k(rawPcm, micCtx.sampleRate);
+    for (let i = 0; i < pcm8k.length; i++) {
+      sampleQueue.push(pcm8k[i]);
+    }
+    // Immediate 80ms first packet for instant attack, then crisp 150ms live packets
+    while (sampleQueue.length >= (seq === 0 ? FIRST_CHUNK_SAMPLES : CHUNK_SAMPLES)) {
+      const targetSize = seq === 0 ? FIRST_CHUNK_SAMPLES : CHUNK_SAMPLES;
+      const batch = sampleQueue.splice(0, targetSize);
+      emitSamples(batch);
     }
   };
 
-  if (options.onLevel) {
-    const data = new Uint8Array(analyser.frequencyBinCount);
-    const pumpLevel = () => {
-      if (stopped) return;
-      analyser.getByteTimeDomainData(data);
-      let sumSq = 0;
-      for (let i = 0; i < data.length; i += 1) {
-        const n = (data[i] - 128) / 128;
-        sumSq += n * n;
-      }
-      const rms = Math.sqrt(sumSq / data.length);
-      options.onLevel?.(Math.min(100, Math.round(rms * 320)));
-      rafId = window.requestAnimationFrame(pumpLevel);
-    };
-    rafId = window.requestAnimationFrame(pumpLevel);
-  }
+  const levelData = new Uint8Array(analyser.frequencyBinCount);
+  const meterTimer = window.setInterval(() => {
+    if (closed) return;
+    const elapsed = Date.now() - startedAt;
+    options.onElapsed?.(elapsed);
+    analyser.getByteFrequencyData(levelData);
+    let sum = 0;
+    for (let i = 0; i < levelData.length; i++) sum += levelData[i];
+    const avg = levelData.length > 0 ? sum / levelData.length : 0;
+    options.onLevel?.(Math.min(1, avg / 90));
 
-  const elapsedTimer = window.setInterval(() => {
-    if (!stopped) {
-      options.onElapsed?.(Date.now() - startedAt);
+    if (elapsed >= MAX_TX_DURATION_MS) {
+      void cleanup(true);
+      options.onAutoStop?.();
     }
-  }, 120);
+  }, 60);
 
-  const cleanup = () => {
-    if (rafId !== null) {
-      window.cancelAnimationFrame(rafId);
-      rafId = null;
+  const cleanup = async (flushTail: boolean) => {
+    if (closed) return;
+    closed = true;
+    window.clearInterval(meterTimer);
+    if (flushTail && !cancelled && sampleQueue.length >= 160) {
+      const tail = sampleQueue.splice(0, sampleQueue.length);
+      emitSamples(tail);
+    } else {
+      sampleQueue.length = 0;
     }
-    window.clearInterval(elapsedTimer);
-    window.clearTimeout(autoStopTimer);
-    processor.onaudioprocess = null;
     try {
+      processor.onaudioprocess = null;
       source.disconnect();
       analyser.disconnect();
       processor.disconnect();
       silentGain.disconnect();
     } catch {
-      // Ignore disconnect errors
+      // Ignore disconnect races
     }
-    stream.getTracks().forEach((track) => {
+    stream.getTracks().forEach((t) => {
       try {
-        track.stop();
+        t.stop();
       } catch {
         // Ignore
       }
     });
-    options.onLevel?.(0);
-  };
-
-  const stopInternal = (flushRemaining: boolean) => {
-    if (stopped) return;
-    stopped = true;
-    if (flushRemaining && sampleRing.length >= MIN_FINAL_CHUNK_SAMPLES) {
-      emitSamples(sampleRing, true);
+    // Close dedicated mic AudioContext so Android/Pixel releases MODE_IN_COMMUNICATION cleanly
+    try {
+      await micCtx.close();
+    } catch {
+      // Ignore
     }
-    sampleRing = new Float32Array(0);
-    cleanup();
+    // Give Android/Pixel a brief beat to switch back to STREAM_MUSIC loudspeaker, then heal RX
+    window.setTimeout(() => {
+      void recoverPlaybackAudio();
+    }, 80);
   };
-
-  const autoStopTimer = window.setTimeout(() => {
-    if (!stopped) {
-      stopInternal(true);
-      options.onAutoStop?.();
-    }
-  }, maxDurationMs);
 
   return {
     stop: async () => {
-      stopInternal(true);
+      await cleanup(true);
     },
     cancel: () => {
-      stopInternal(false);
+      cancelled = true;
+      void cleanup(false);
     },
   };
 }
 
-// ============================================================================
-// Gapless Live Voice Stream Receiver (Web Audio Scheduler)
-// ============================================================================
+// --- Ultra-Low-Latency Gapless Live Voice Player + Pixel WAV <audio> Fallback ---
+
+export interface LiveVoiceStreamPlayerCallbacks {
+  onStateChange?: (speakerName: string | null) => void;
+}
 
 export class LiveVoiceStreamPlayer {
-  private gainNode: GainNode | null = null;
-  private activeSources = new Set<AudioBufferSourceNode>();
+  private callbacks: LiveVoiceStreamPlayerCallbacks;
   private nextStartTime = 0;
-  private volume = 0.9;
+  private activeCtx: AudioContext | null = null;
+  private activeSources = new Set<AudioBufferSourceNode>();
   private rogerBeepEnabled = true;
-  private streamActive = false;
   private currentSpeakerName: string | null = null;
-  private idleTimer: number | null = null;
-  private onStateChange: (speakerName: string | null) => void;
-  private onNeedsUnlock: () => void;
+  private endTimer: number | null = null;
+  private streamHasPlayedStartTone = false;
+  // Boosted HTMLAudio fallback queue when Web Audio is temporarily unavailable/suspended on Pixel
+  private fallbackQueue: Array<{url: string; senderName: string}> = [];
+  private fallbackPlaying = false;
+  private fallbackAudio: HTMLAudioElement | null = null;
 
-  constructor(options: {
-    onStateChange: (speakerName: string | null) => void;
-    onNeedsUnlock: () => void;
-  }) {
-    this.onStateChange = options.onStateChange;
-    this.onNeedsUnlock = options.onNeedsUnlock;
+  constructor(callbacks: LiveVoiceStreamPlayerCallbacks) {
+    this.callbacks = callbacks;
   }
 
-  public setVolume(vol: number): void {
-    this.volume = clampVolume(vol);
-    if (this.gainNode) {
-      this.gainNode.gain.value = this.volume;
-    }
+  isUlawMime(mimeType: string): boolean {
+    return (mimeType || '').toLowerCase().includes('ulaw');
   }
 
-  public setRogerBeepEnabled(enabled: boolean): void {
+  setRogerBeepEnabled(enabled: boolean): void {
     this.rogerBeepEnabled = enabled;
   }
 
-  public isUlawMime(mimeType: string): boolean {
-    return mimeType.toLowerCase().startsWith('audio/ulaw');
+  private setSpeaker(name: string | null): void {
+    if (this.currentSpeakerName !== name) {
+      this.currentSpeakerName = name;
+      this.callbacks.onStateChange?.(name);
+    }
   }
 
-  public enqueueUlawPacket(packet: {
-    base64: string;
-    senderName: string;
-  }): boolean {
-    const ctx = getOrCreateAudioContext();
-    if (!ctx) return false;
+  private scheduleIdleEnd(): void {
+    if (this.endTimer !== null) window.clearTimeout(this.endTimer);
+    this.endTimer = window.setTimeout(() => {
+      this.endTimer = null;
+      if (this.activeSources.size === 0 && !this.fallbackPlaying && this.fallbackQueue.length === 0) {
+        if (this.streamHasPlayedStartTone && this.rogerBeepEnabled) {
+          playRogerBeep(masterVolume);
+        }
+        this.streamHasPlayedStartTone = false;
+        this.setSpeaker(null);
+      }
+    }, 520);
+  }
 
-    if (ctx.state !== 'running') {
-      void ctx.resume().catch(() => {});
-      this.onNeedsUnlock();
-      return false;
-    }
-
-    if (!this.gainNode) {
-      this.gainNode = ctx.createGain();
-      this.gainNode.gain.value = this.volume;
-      this.gainNode.connect(ctx.destination);
-    }
-
-    let samples: Float32Array;
+  private decodeUlawPacket(base64: string): Float32Array<ArrayBuffer> | null {
+    let bytes: Uint8Array;
     try {
-      samples = decodeUlawBase64ToFloat32(packet.base64);
+      bytes = base64ToUint8(base64);
+    } catch {
+      return null;
+    }
+    if (bytes.length === 0) return null;
+
+    const floatSamples = new Float32Array(new ArrayBuffer(bytes.length * 4));
+    for (let i = 0; i < bytes.length; i++) {
+      floatSamples[i] = ULAW_DECODE_TABLE[bytes[i]];
+    }
+
+    // Crisp micro fade-in/out on packet edges to prevent clicks/pops
+    const fadeLen = Math.min(32, Math.floor(floatSamples.length / 6));
+    for (let i = 0; i < fadeLen; i++) {
+      const gain = 0.5 * (1 - Math.cos((Math.PI * i) / fadeLen));
+      floatSamples[i] *= gain;
+      floatSamples[floatSamples.length - 1 - i] *= gain;
+    }
+    return floatSamples;
+  }
+
+  private playViaHtmlAudioFallback(floatSamples: Float32Array, senderName: string): boolean {
+    if (typeof Audio === 'undefined' || masterVolume <= 0.01) return false;
+    try {
+      const wavBlob = createBoostedWavBlob(floatSamples, masterVolume);
+      const url = URL.createObjectURL(wavBlob);
+      this.fallbackQueue.push({url, senderName});
+      if (this.fallbackQueue.length > 6) {
+        const dropped = this.fallbackQueue.shift();
+        if (dropped) URL.revokeObjectURL(dropped.url);
+      }
+      this.drainFallbackQueue();
+      return true;
     } catch {
       return false;
     }
-    if (samples.length === 0) return false;
+  }
 
-    const buffer = ctx.createBuffer(1, samples.length, LIVE_SAMPLE_RATE);
-    buffer.getChannelData(0).set(samples);
-
-    const now = ctx.currentTime;
-    const isFreshBurst = !this.streamActive || this.nextStartTime < now - 0.15;
-
-    if (isFreshBurst) {
-      if (this.rogerBeepEnabled) {
-        playRxStartTone(this.volume);
-      }
-      // 90ms jitter cushion for smooth gapless live playback across mobile networks
-      this.nextStartTime = now + 0.09;
-    } else if (this.nextStartTime < now + 0.02) {
-      this.nextStartTime = now + 0.02;
+  private drainFallbackQueue(): void {
+    if (this.fallbackPlaying || this.fallbackQueue.length === 0) return;
+    const item = this.fallbackQueue.shift()!;
+    this.fallbackPlaying = true;
+    this.setSpeaker(item.senderName);
+    if (this.endTimer !== null) {
+      window.clearTimeout(this.endTimer);
+      this.endTimer = null;
     }
 
-    const source = ctx.createBufferSource();
-    source.buffer = buffer;
-    source.connect(this.gainNode);
+    const audio = this.fallbackAudio ?? new Audio();
+    this.fallbackAudio = audio;
+    audio.volume = 1.0; // Gain is already baked & soft-limited into the WAV samples
+    audio.src = item.url;
 
-    const startTime = this.nextStartTime;
-    this.nextStartTime = startTime + buffer.duration;
+    const finish = () => {
+      try {
+        URL.revokeObjectURL(item.url);
+      } catch {
+        // Ignore
+      }
+      this.fallbackPlaying = false;
+      if (this.fallbackQueue.length > 0) {
+        this.drainFallbackQueue();
+      } else {
+        this.scheduleIdleEnd();
+      }
+    };
 
-    this.activeSources.add(source);
-    source.onended = () => {
-      this.activeSources.delete(source);
+    audio.onended = finish;
+    audio.onerror = finish;
+    const p = audio.play();
+    if (p && typeof p.catch === 'function') {
+      p.catch(() => {
+        finish();
+      });
+    }
+  }
+
+  enqueueUlawPacket(packet: {base64: string; senderName: string}): boolean {
+    const floatSamples = this.decodeUlawPacket(packet.base64);
+    if (!floatSamples) return true;
+
+    const ctx = getPlaybackAudioContext();
+    // If AudioContext was rebuilt (e.g. after Pixel AudioFlinger recovery), reset schedule clock
+    if (ctx && this.activeCtx !== ctx) {
+      this.activeCtx = ctx;
+      this.nextStartTime = 0;
+      this.activeSources.clear();
+    }
+
+    if (!ctx || ctx.state !== 'running') {
+      // Trigger immediate async resume for the next packet, AND try HTMLAudio fallback right away
+      if (ctx) {
+        void ctx.resume().catch(() => {});
+      }
+      return this.playViaHtmlAudioFallback(floatSamples, packet.senderName);
+    }
+
+    const buffer = ctx.createBuffer(1, floatSamples.length, TARGET_SAMPLE_RATE);
+    buffer.copyToChannel(floatSamples, 0);
+
+    const src = ctx.createBufferSource();
+    src.buffer = buffer;
+    const bus = getMasterOutputBus(ctx);
+    src.connect(bus);
+
+    const now = ctx.currentTime;
+    const isNewBurst = this.nextStartTime <= now + 0.008;
+    if (isNewBurst) {
+      // Ultra-tight 25ms jitter cushion (was 90ms) for near-instant playback
+      this.nextStartTime = now + 0.025;
+      if (!this.streamHasPlayedStartTone && this.rogerBeepEnabled) {
+        this.streamHasPlayedStartTone = true;
+        playRxStartTone(masterVolume);
+      }
+    } else if (this.nextStartTime - now > 0.65) {
+      // Aggressive drift clamp (was 2.5s) prevents lag buildup during mobile jitter
+      this.nextStartTime = now + 0.025;
+    }
+
+    this.setSpeaker(packet.senderName);
+
+    if (this.endTimer !== null) {
+      window.clearTimeout(this.endTimer);
+      this.endTimer = null;
+    }
+
+    const startAt = this.nextStartTime;
+    this.nextStartTime = startAt + buffer.duration;
+    this.activeSources.add(src);
+    src.onended = () => {
+      this.activeSources.delete(src);
+      try {
+        src.disconnect();
+      } catch {
+        // Ignore
+      }
+      const remainingMs = Math.max(0, Math.round((this.nextStartTime - ctx.currentTime) * 1000));
+      if (this.activeSources.size === 0 && remainingMs <= 40) {
+        this.scheduleIdleEnd();
+      }
     };
 
     try {
-      source.start(startTime);
+      src.start(startAt);
+      return true;
     } catch {
-      this.activeSources.delete(source);
-      return false;
-    }
-
-    this.streamActive = true;
-    if (this.currentSpeakerName !== packet.senderName) {
-      this.currentSpeakerName = packet.senderName;
-      this.onStateChange(packet.senderName);
-    }
-
-    // Schedule stream-end roger beep shortly after the last scheduled packet finishes
-    if (this.idleTimer !== null) {
-      window.clearTimeout(this.idleTimer);
-    }
-    const msUntilEnd = Math.max(250, Math.round((this.nextStartTime - ctx.currentTime) * 1000) + 520);
-    this.idleTimer = window.setTimeout(() => {
-      this.idleTimer = null;
-      if (this.streamActive) {
-        this.streamActive = false;
-        this.currentSpeakerName = null;
-        this.onStateChange(null);
-        if (this.rogerBeepEnabled) {
-          playRogerBeep(this.volume);
-        }
+      this.activeSources.delete(src);
+      try {
+        src.disconnect();
+      } catch {
+        // Ignore
       }
-    }, msUntilEnd);
-
-    return true;
+      return this.playViaHtmlAudioFallback(floatSamples, packet.senderName);
+    }
   }
 
-  public stop(): void {
-    if (this.idleTimer !== null) {
-      window.clearTimeout(this.idleTimer);
-      this.idleTimer = null;
+  stop(): void {
+    if (this.endTimer !== null) {
+      window.clearTimeout(this.endTimer);
+      this.endTimer = null;
     }
     for (const src of this.activeSources) {
       try {
         src.stop();
         src.disconnect();
       } catch {
-        // Ignore stop errors
+        // Ignore already-stopped nodes
       }
     }
     this.activeSources.clear();
-    this.nextStartTime = 0;
-    if (this.streamActive || this.currentSpeakerName !== null) {
-      this.streamActive = false;
-      this.currentSpeakerName = null;
-      this.onStateChange(null);
+    if (this.fallbackAudio) {
+      try {
+        this.fallbackAudio.pause();
+        this.fallbackAudio.src = '';
+      } catch {
+        // Ignore
+      }
     }
+    for (const item of this.fallbackQueue) {
+      try {
+        URL.revokeObjectURL(item.url);
+      } catch {
+        // Ignore
+      }
+    }
+    this.fallbackQueue = [];
+    this.fallbackPlaying = false;
+    this.nextStartTime = 0;
+    this.streamHasPlayedStartTone = false;
+    this.setSpeaker(null);
   }
 }
 
-/** Fallback player for legacy WebM/MP4 clips from older client sessions */
-export function playBase64Audio(options: {
+// --- Backward-Compatible Legacy Base64 Audio Clip Playback ---
+
+export interface AudioPlaybackHandle {
+  promise: Promise<void>;
+  stop: () => void;
+}
+
+export function playBase64Audio(params: {
   base64: string;
   mimeType: string;
-  volume: number;
+  volume?: number;
 }): AudioPlaybackHandle {
-  const cleaned = options.base64.replace(/\s+/g, '');
-  let binaryStr: string;
-  try {
-    binaryStr = window.atob(cleaned);
-  } catch {
-    return {
-      promise: Promise.reject(new Error('Format data suara tidak valid.')),
-      stop: () => {},
-    };
-  }
+  const safeMime = normalizeAudioMimeType(params.mimeType);
+  const bytes = base64ToUint8(params.base64);
+  const blob = new Blob([bytes.buffer as ArrayBuffer], {type: safeMime});
+  const url = URL.createObjectURL(blob);
+  const audio = new Audio(url);
+  audio.volume = Math.max(0, Math.min(1, params.volume ?? masterVolume));
 
-  const bytes = new Uint8Array(binaryStr.length);
-  for (let i = 0; i < binaryStr.length; i += 1) {
-    bytes[i] = binaryStr.charCodeAt(i);
-  }
-
-  const blob = new Blob([bytes], {type: normalizeAudioMimeType(options.mimeType)});
-  const objectUrl = URL.createObjectURL(blob);
-  const audio = new Audio(objectUrl);
-  audio.volume = clampVolume(options.volume);
-  audio.preload = 'auto';
-  audio.setAttribute('playsinline', 'true');
-
-  let settled = false;
-  let resolvePromise: (() => void) | null = null;
-
+  let stopped = false;
   const cleanup = () => {
-    audio.onended = null;
-    audio.onerror = null;
-    URL.revokeObjectURL(objectUrl);
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+      // Ignore
+    }
   };
 
   const promise = new Promise<void>((resolve, reject) => {
-    resolvePromise = resolve;
-
     audio.onended = () => {
-      if (settled) return;
-      settled = true;
       cleanup();
       resolve();
     };
-
     audio.onerror = () => {
-      if (settled) return;
-      settled = true;
       cleanup();
-      reject(new Error('Audio tidak dapat diputar oleh browser perangkat ini.'));
+      if (stopped) {
+        resolve();
+      } else {
+        reject(new Error('Gagal memutar klip audio.'));
+      }
     };
-
-    const playResult = audio.play();
-    if (playResult && typeof playResult.catch === 'function') {
-      playResult.catch((err: unknown) => {
-        if (settled) return;
-        settled = true;
+    const playPromise = audio.play();
+    if (playPromise && typeof playPromise.catch === 'function') {
+      playPromise.catch((err) => {
         cleanup();
-        const errorObj =
-          err instanceof Error ? err : new Error(String(err || 'Playback blocked'));
-        reject(errorObj);
+        if (stopped) {
+          resolve();
+        } else {
+          reject(err);
+        }
       });
     }
   });
 
-  const stop = () => {
-    if (settled) return;
-    settled = true;
-    try {
-      audio.pause();
-      audio.currentTime = 0;
-    } catch {
-      // Ignore pause errors
-    }
-    cleanup();
-    resolvePromise?.();
+  return {
+    promise,
+    stop: () => {
+      stopped = true;
+      try {
+        audio.pause();
+        audio.currentTime = 0;
+      } catch {
+        // Ignore
+      }
+      cleanup();
+    },
   };
-
-  return {promise, stop};
 }
