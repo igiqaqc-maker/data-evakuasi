@@ -38,6 +38,158 @@ let masterVolume = DEFAULT_VOLUME_BOOST;
 let stateChangeBound = false;
 let deviceChangeBound = false;
 
+export type AudioRouteMode = 'speaker' | 'headset';
+
+export interface AudioRouteInfo {
+  mode: AudioRouteMode;
+  outputDeviceId: string;
+  inputDeviceId: string;
+  label: string;
+}
+
+const HEADSET_DEVICE_RE =
+  /headset|headphone|earphone|earbud|airpod|bluetooth|hands[- ]?free|wired|usb audio|aux|buds|sony|jbl|bose|sennheiser|soundcore|jabra|plantronics|anker|beats/i;
+const BUILTIN_DEVICE_RE =
+  /built[- ]?in|internal\s+(mic|speaker)|speakerphone|earpiece|receiver|laptop\s+(mic|speaker)|microphone\s+array|realtek.*speaker/i;
+
+let currentAudioRoute: AudioRouteInfo = {
+  mode: 'speaker',
+  outputDeviceId: '',
+  inputDeviceId: '',
+  label: 'Speaker Perangkat',
+};
+let activeFallbackAudioEl: HTMLAudioElement | null = null;
+const audioRouteListeners = new Set<(info: AudioRouteInfo) => void>();
+
+function isExternalHeadsetDevice(device: MediaDeviceInfo): boolean {
+  const id = (device.deviceId || '').trim().toLowerCase();
+  if (!id || id === 'default' || id === 'communications') return false;
+  const label = (device.label || '').trim();
+  if (!label) return false;
+  if (BUILTIN_DEVICE_RE.test(label) && !/bluetooth|usb|wired|airpod|headset|headphone|earphone|earbud/i.test(label)) {
+    return false;
+  }
+  return HEADSET_DEVICE_RE.test(label);
+}
+
+async function detectPreferredAudioDevices(): Promise<AudioRouteInfo> {
+  if (typeof navigator === 'undefined' || !navigator.mediaDevices?.enumerateDevices) {
+    return {
+      mode: 'speaker',
+      outputDeviceId: '',
+      inputDeviceId: '',
+      label: 'Speaker Perangkat',
+    };
+  }
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const headsetOutput = devices.find(
+      (d) => d.kind === 'audiooutput' && isExternalHeadsetDevice(d),
+    );
+    const headsetInput = devices.find(
+      (d) => d.kind === 'audioinput' && isExternalHeadsetDevice(d),
+    );
+
+    if (headsetOutput || headsetInput) {
+      return {
+        mode: 'headset',
+        outputDeviceId: headsetOutput?.deviceId ?? '',
+        inputDeviceId: headsetInput?.deviceId ?? '',
+        label: headsetOutput?.label || headsetInput?.label || 'Headset / Earphone',
+      };
+    }
+  } catch {
+    // Ignore enumerateDevices errors on restricted browsers
+  }
+  return {
+    mode: 'speaker',
+    outputDeviceId: '',
+    inputDeviceId: '',
+    label: 'Speaker Perangkat',
+  };
+}
+
+function notifyAudioRouteListeners(next: AudioRouteInfo): void {
+  const changed =
+    currentAudioRoute.mode !== next.mode ||
+    currentAudioRoute.outputDeviceId !== next.outputDeviceId ||
+    currentAudioRoute.inputDeviceId !== next.inputDeviceId ||
+    currentAudioRoute.label !== next.label;
+  currentAudioRoute = next;
+  if (changed) {
+    for (const cb of audioRouteListeners) {
+      try {
+        cb(next);
+      } catch {
+        // Ignore subscriber error
+      }
+    }
+  }
+}
+
+async function applySinkIdSafe(target: unknown, sinkId: string): Promise<void> {
+  if (!target || typeof target !== 'object') return;
+  const sinkable = target as {setSinkId?: (id: string) => Promise<void>};
+  if (typeof sinkable.setSinkId !== 'function') return;
+  try {
+    await sinkable.setSinkId(sinkId);
+  } catch {
+    // Unsupported device or browser restriction — fall back silently
+  }
+}
+
+/**
+ * Detects whether an earphone/headset is connected and routes Web Audio + HTMLAudio fallback
+ * output to it (`setSinkId`), otherwise uses the device loudspeaker by default.
+ */
+export async function applyPreferredAudioOutputRoute(): Promise<AudioRouteInfo> {
+  preferLoudspeakerAudioSession();
+  const route = await detectPreferredAudioDevices();
+  const targetSinkId = route.mode === 'headset' ? route.outputDeviceId : '';
+  if (playbackAudioCtx && (playbackAudioCtx.state as string) !== 'closed') {
+    await applySinkIdSafe(playbackAudioCtx, targetSinkId);
+  }
+  if (activeFallbackAudioEl) {
+    await applySinkIdSafe(activeFallbackAudioEl, targetSinkId);
+  }
+  notifyAudioRouteListeners(route);
+  return route;
+}
+
+export function getCurrentAudioRoute(): AudioRouteInfo {
+  return currentAudioRoute;
+}
+
+function ensureDeviceChangeListener(): void {
+  if (
+    deviceChangeBound ||
+    typeof navigator === 'undefined' ||
+    !navigator.mediaDevices?.addEventListener
+  ) {
+    return;
+  }
+  deviceChangeBound = true;
+  try {
+    navigator.mediaDevices.addEventListener('devicechange', () => {
+      void applyPreferredAudioOutputRoute().finally(() => {
+        void recoverPlaybackAudio();
+      });
+    });
+  } catch {
+    // Ignore unsupported devicechange
+  }
+}
+
+export function subscribeAudioRouteChange(cb: (info: AudioRouteInfo) => void): () => void {
+  ensureDeviceChangeListener();
+  audioRouteListeners.add(cb);
+  cb(currentAudioRoute);
+  void applyPreferredAudioOutputRoute();
+  return () => {
+    audioRouteListeners.delete(cb);
+  };
+}
+
 /** Hints mobile OS to prefer the main loudspeaker (STREAM_MUSIC / playback) over earpiece. */
 function preferLoudspeakerAudioSession(): void {
   try {
@@ -114,20 +266,7 @@ function bindContextListeners(ctx: AudioContext): void {
       }
     });
   }
-  if (
-    !deviceChangeBound &&
-    typeof navigator !== 'undefined' &&
-    navigator.mediaDevices?.addEventListener
-  ) {
-    deviceChangeBound = true;
-    try {
-      navigator.mediaDevices.addEventListener('devicechange', () => {
-        void recoverPlaybackAudio();
-      });
-    } catch {
-      // Ignore unsupported devicechange
-    }
-  }
+  ensureDeviceChangeListener();
 }
 
 function getPlaybackAudioContext(): AudioContext | null {
@@ -195,6 +334,7 @@ export async function unlockRadioAudio(): Promise<boolean> {
   const ctx = getPlaybackAudioContext();
   if (!ctx) return false;
   getMasterOutputBus(ctx);
+  void applyPreferredAudioOutputRoute();
   if (ctx.state === 'running') {
     return true;
   }
@@ -227,6 +367,7 @@ export async function recoverPlaybackAudio(): Promise<boolean> {
   preferLoudspeakerAudioSession();
   const ctx = getPlaybackAudioContext();
   if (!ctx) return false;
+  void applyPreferredAudioOutputRoute();
   if (ctx.state === 'running') {
     return true;
   }
@@ -477,15 +618,21 @@ export async function startBinaryMicStream(
     throw new Error('Browser ini tidak mendukung akses mikrofon untuk Interkom PTT.');
   }
 
+  const preferred = await detectPreferredAudioDevices();
+  const audioConstraints: MediaTrackConstraints = {
+    echoCancellation: true,
+    noiseSuppression: true,
+    autoGainControl: true,
+    channelCount: 1,
+    ...(preferred.mode === 'headset' && preferred.inputDeviceId
+      ? {deviceId: {ideal: preferred.inputDeviceId}}
+      : {}),
+  };
+
   let stream: MediaStream;
   try {
     stream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true,
-        channelCount: 1,
-      },
+      audio: audioConstraints,
     });
   } catch (err) {
     const name = (err as {name?: string})?.name ?? '';
@@ -497,6 +644,9 @@ export async function startBinaryMicStream(
     }
     throw new Error(err instanceof Error ? err.message : 'Gagal mengakses mikrofon.');
   }
+
+  // Re-evaluate output/input device labels now that mic permission is active
+  void applyPreferredAudioOutputRoute();
 
   const AudioCtx = getAudioContextCtor();
   if (!AudioCtx) {
@@ -770,6 +920,11 @@ export class MultiSpeakerStreamPlayer {
 
     const audio = this.fallbackAudio ?? new Audio();
     this.fallbackAudio = audio;
+    activeFallbackAudioEl = audio;
+    void applySinkIdSafe(
+      audio,
+      currentAudioRoute.mode === 'headset' ? currentAudioRoute.outputDeviceId : '',
+    );
     audio.volume = 1.0;
     audio.src = item.url;
 

@@ -58,14 +58,17 @@ import {
 } from './lib/firestoreRequests';
 import {
   ActiveLiveMicStreamer,
+  AudioRouteInfo,
   DEFAULT_VOLUME_BOOST,
   MAX_VOLUME_BOOST,
   MultiSpeakerStreamPlayer,
+  getCurrentAudioRoute,
   playRogerBeep,
   playTxStartTone,
   recoverPlaybackAudio,
   setMasterRadioVolume,
   startBinaryMicStream,
+  subscribeAudioRouteChange,
   unlockRadioAudio,
 } from './lib/intercomAudio';
 import {
@@ -89,6 +92,7 @@ import {ErrorBoundary} from './components/ErrorBoundary';
 import {AuthGate} from './components/AuthGate';
 import {AdaptiveNav} from './components/AdaptiveNav';
 import {CommandHeader} from './components/CommandHeader';
+import {FloatingPttButton} from './components/FloatingPttButton';
 import {DashboardView} from './components/DashboardView';
 import {EmployeeStatusFilter, EmployeesView} from './components/EmployeesView';
 import {
@@ -303,6 +307,7 @@ function EvacuationAppContent() {
   const [wsLatencyMs, setWsLatencyMs] = useState<number | null>(null);
   const [wsPeers, setWsPeers] = useState<WsPeerInfo[]>([]);
   const [wsActiveSpeakers, setWsActiveSpeakers] = useState<Record<number, string>>({});
+  const [audioRoute, setAudioRoute] = useState<AudioRouteInfo>(() => getCurrentAudioRoute());
 
   const activeStreamerRef = useRef<ActiveLiveMicStreamer | null>(null);
   const wsClientRef = useRef<WsIntercomClient | null>(null);
@@ -768,6 +773,11 @@ function EvacuationAppContent() {
     };
   }, [isApprovedMember]);
 
+  // 9b. Auto-detect speaker vs connected earphone/headset audio routing
+  useEffect(() => {
+    return subscribeAudioRouteChange(setAudioRoute);
+  }, []);
+
   // 10. Global Intercom Channel Subscription & Default Seeding
   useEffect(() => {
     if (!isApprovedMember || !user) {
@@ -1220,7 +1230,7 @@ function EvacuationAppContent() {
         description: params.description,
       });
       handleSelectIntercomChannel(created.id);
-      showToast('success', `Channel ${created.code} · ${created.name} berhasil ditambahkan.`);
+      showToast('success', `Channel ${created.code} berhasil ditambahkan.`);
     },
     [user, isOwner, handleSelectIntercomChannel, showToast],
   );
@@ -1229,14 +1239,10 @@ function EvacuationAppContent() {
     (channel: IntercomChannelDoc) => {
       if (!isOwner || channel.isDefault) return;
       setConfirmAction({
-        title: `Hapus Channel ${channel.code} · ${channel.name}?`,
+        title: `Hapus Channel ${channel.code}?`,
         description:
           'Channel tambahan ini akan dihapus dari daftar Interkom seluruh perangkat. Channel bawaan tidak akan terpengaruh.',
-        details: [
-          `Kode: ${channel.code}`,
-          `Nama: ${channel.name}`,
-          channel.description ? `Keterangan: ${channel.description}` : 'Channel tambahan Owner',
-        ],
+        details: [`Channel: ${channel.code}`, 'Channel tambahan Owner'],
         confirmLabel: 'Ya, Hapus Channel',
         tone: 'danger',
         run: async () => {
@@ -1244,7 +1250,7 @@ function EvacuationAppContent() {
           if (activeIntercomChannelId === channel.id) {
             handleSelectIntercomChannel(DEFAULT_INTERCOM_CHANNELS[0].id);
           }
-          showToast('info', `Channel ${channel.code} · ${channel.name} telah dihapus.`);
+          showToast('info', `Channel ${channel.code} telah dihapus.`);
         },
       });
     },
@@ -1857,19 +1863,6 @@ function EvacuationAppContent() {
           isOnline={isOnline}
           lastSyncedAt={lastSyncedAt}
           pollingIntervalSec={settings.pollingIntervalSec}
-          showQuickPtt={activeTab === 'peta' || activeTab === 'karyawan'}
-          pttChannelCode={activeIntercomChannel?.code ?? 'CH 01'}
-          pttTalkMode={intercomTalkMode}
-          isPttTransmitting={isTransmitting}
-          isPttSending={isSendingAudio}
-          pttElapsedMs={txElapsedMs}
-          pttRemoteSpeakerName={activeRemoteSpeakerName}
-          pttPlayingSpeakerName={
-            effectivePlayingSpeakersByChannel[activeIntercomChannelId] ??
-            liveBroadcasts[0]?.speakerName ??
-            null
-          }
-          headsetPttEnabled={headsetPttEnabled}
           onChangeInterval={(sec) => void handleChangeInterval(sec)}
           onTogglePolling={() => setPollingEnabled((v) => !v)}
           onManualSync={() => void syncFromGoogleSheets(true)}
@@ -1880,8 +1873,6 @@ function EvacuationAppContent() {
           }}
           onOpenApproval={() => setActiveTab('approval')}
           onLogout={() => void handleLogout()}
-          onStartPttTransmit={handleStartIntercomTransmit}
-          onStopPttTransmitAndSend={handleStopIntercomTransmitAndSend}
         />
 
         <main className="flex-1 p-4 lg:p-6 pb-24 md:pb-8 max-w-7xl w-full mx-auto space-y-5">
@@ -1961,6 +1952,7 @@ function EvacuationAppContent() {
               intercomError={intercomError}
               wsConnectionState={wsState}
               wsLatencyMs={wsLatencyMs}
+              audioRoute={audioRoute}
               onSelectChannel={handleSelectIntercomChannel}
               onChangeTalkMode={handleChangeIntercomTalkMode}
               onToggleSpeaker={handleToggleIntercomSpeaker}
@@ -1972,6 +1964,27 @@ function EvacuationAppContent() {
               onCancelTransmit={handleCancelIntercomTransmit}
               onCreateChannel={handleCreateIntercomChannel}
               onRequestDeleteChannel={handleRequestDeleteIntercomChannel}
+            />
+          )}
+
+          {(activeTab === 'peta' || activeTab === 'karyawan') && (
+            <FloatingPttButton
+              isOnline={isOnline}
+              channelCode={activeIntercomChannel?.code ?? 'CH 01'}
+              talkMode={intercomTalkMode}
+              isTransmitting={isTransmitting}
+              isSending={isSendingAudio}
+              elapsedMs={txElapsedMs}
+              isRxLive={
+                Boolean(
+                  effectivePlayingSpeakersByChannel[activeIntercomChannelId] ??
+                    liveBroadcasts[0]?.speakerName ??
+                    activeRemoteSpeakerName,
+                ) && !isTransmitting
+              }
+              headsetPttEnabled={headsetPttEnabled}
+              onStartTransmit={handleStartIntercomTransmit}
+              onStopTransmitAndSend={handleStopIntercomTransmitAndSend}
             />
           )}
 

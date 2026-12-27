@@ -60,7 +60,7 @@ export function isChannelSpeakerActive(channel: IntercomChannelDoc | null): bool
 }
 
 /**
- * Ensures the 4 built-in default Intercom channels exist in Firestore.
+ * Ensures the 8 built-in default Intercom channels exist in Firestore.
  * Uses deterministic IDs so repeated calls are idempotent and safe.
  */
 export async function ensureDefaultIntercomChannels(user: User): Promise<void> {
