@@ -58,11 +58,9 @@ import {
 } from './lib/firestoreRequests';
 import {
   ActiveLiveMicStreamer,
-  AudioRouteInfo,
   DEFAULT_VOLUME_BOOST,
   MAX_VOLUME_BOOST,
   MultiSpeakerStreamPlayer,
-  getCurrentAudioRoute,
   playRogerBeep,
   playTxStartTone,
   recoverPlaybackAudio,
@@ -109,9 +107,6 @@ import {ConfirmModal} from './components/ConfirmModal';
 
 const APPROVED_UIDS_STORAGE_KEY = 'data-evakuasi-approved-uids';
 const INTERCOM_CHANNEL_KEY = 'data-evakuasi-intercom-channel';
-const INTERCOM_SPEAKER_KEY = 'data-evakuasi-intercom-speaker';
-const INTERCOM_ROGER_KEY = 'data-evakuasi-intercom-roger';
-const INTERCOM_HEADSET_KEY = 'data-evakuasi-intercom-headset';
 const INTERCOM_MODE_KEY = 'data-evakuasi-intercom-mode';
 const INTERCOM_VOLUME_KEY = 'data-evakuasi-intercom-volume';
 
@@ -145,16 +140,6 @@ function senderUidToSlot(uid: string): number {
 function readStoredString(key: string, fallback: string): string {
   try {
     return window.localStorage.getItem(key) || fallback;
-  } catch {
-    return fallback;
-  }
-}
-
-function readStoredBool(key: string, fallback: boolean): boolean {
-  try {
-    const val = window.localStorage.getItem(key);
-    if (val === null) return fallback;
-    return val === 'true';
   } catch {
     return fallback;
   }
@@ -279,15 +264,9 @@ function EvacuationAppContent() {
     readStoredString(INTERCOM_CHANNEL_KEY, DEFAULT_INTERCOM_CHANNELS[0].id),
   );
   const [intercomListeners, setIntercomListeners] = useState<IntercomListenerDoc[]>([]);
-  const [intercomSpeakerEnabled, setIntercomSpeakerEnabled] = useState<boolean>(() =>
-    readStoredBool(INTERCOM_SPEAKER_KEY, true),
-  );
-  const [intercomRogerBeep, setIntercomRogerBeep] = useState<boolean>(() =>
-    readStoredBool(INTERCOM_ROGER_KEY, true),
-  );
-  const [headsetPttEnabled, setHeadsetPttEnabled] = useState<boolean>(() =>
-    readStoredBool(INTERCOM_HEADSET_KEY, true),
-  );
+  const intercomSpeakerEnabled = true;
+  const intercomRogerBeep = true;
+  const headsetPttEnabled = true;
   const [intercomTalkMode, setIntercomTalkMode] = useState<IntercomTalkMode>(() => {
     const saved = readStoredString(INTERCOM_MODE_KEY, 'ptt');
     return saved === 'lock' ? 'lock' : 'ptt';
@@ -307,7 +286,6 @@ function EvacuationAppContent() {
   const [wsLatencyMs, setWsLatencyMs] = useState<number | null>(null);
   const [wsPeers, setWsPeers] = useState<WsPeerInfo[]>([]);
   const [wsActiveSpeakers, setWsActiveSpeakers] = useState<Record<number, string>>({});
-  const [audioRoute, setAudioRoute] = useState<AudioRouteInfo>(() => getCurrentAudioRoute());
 
   const activeStreamerRef = useRef<ActiveLiveMicStreamer | null>(null);
   const wsClientRef = useRef<WsIntercomClient | null>(null);
@@ -775,7 +753,7 @@ function EvacuationAppContent() {
 
   // 9b. Auto-detect speaker vs connected earphone/headset audio routing
   useEffect(() => {
-    return subscribeAudioRouteChange(setAudioRoute);
+    return subscribeAudioRouteChange(() => {});
   }, []);
 
   // 10. Global Intercom Channel Subscription & Default Seeding
@@ -1161,53 +1139,6 @@ function EvacuationAppContent() {
       // Ignore
     }
   }, []);
-
-  const handleToggleIntercomSpeaker = useCallback(() => {
-    setIntercomSpeakerEnabled((prev) => {
-      const next = !prev;
-      if (!next) {
-        stopCurrentAudioPlayback();
-      } else {
-        void unlockRadioAudio();
-      }
-      try {
-        window.localStorage.setItem(INTERCOM_SPEAKER_KEY, String(next));
-      } catch {
-        // Ignore
-      }
-      return next;
-    });
-  }, [stopCurrentAudioPlayback]);
-
-  const handleToggleIntercomRogerBeep = useCallback(() => {
-    setIntercomRogerBeep((prev) => {
-      const next = !prev;
-      try {
-        window.localStorage.setItem(INTERCOM_ROGER_KEY, String(next));
-      } catch {
-        // Ignore
-      }
-      return next;
-    });
-  }, []);
-
-  const handleToggleHeadsetPtt = useCallback(() => {
-    setHeadsetPttEnabled((prev) => {
-      const next = !prev;
-      try {
-        window.localStorage.setItem(INTERCOM_HEADSET_KEY, String(next));
-      } catch {
-        // Ignore
-      }
-      showToast(
-        'info',
-        next
-          ? 'Kontrol tombol fisik headset untuk PTT diaktifkan.'
-          : 'Kontrol tombol fisik headset dimatikan.',
-      );
-      return next;
-    });
-  }, [showToast]);
 
   const handleChangeIntercomVolume = useCallback((vol: number) => {
     const clamped = Math.max(0, Math.min(MAX_VOLUME_BOOST, vol));
@@ -1944,20 +1875,14 @@ function EvacuationAppContent() {
               micLevel={micLevel}
               txElapsedMs={txElapsedMs}
               talkMode={intercomTalkMode}
-              speakerEnabled={intercomSpeakerEnabled}
-              rogerBeepEnabled={intercomRogerBeep}
               headsetPttEnabled={headsetPttEnabled}
               volume={intercomVolume}
               playingSpeakersByChannel={effectivePlayingSpeakersByChannel}
               intercomError={intercomError}
               wsConnectionState={wsState}
               wsLatencyMs={wsLatencyMs}
-              audioRoute={audioRoute}
               onSelectChannel={handleSelectIntercomChannel}
               onChangeTalkMode={handleChangeIntercomTalkMode}
-              onToggleSpeaker={handleToggleIntercomSpeaker}
-              onToggleRogerBeep={handleToggleIntercomRogerBeep}
-              onToggleHeadsetPtt={handleToggleHeadsetPtt}
               onChangeVolume={handleChangeIntercomVolume}
               onStartTransmit={handleStartIntercomTransmit}
               onStopTransmitAndSend={handleStopIntercomTransmitAndSend}

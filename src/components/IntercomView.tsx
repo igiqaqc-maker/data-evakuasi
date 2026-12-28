@@ -4,10 +4,7 @@ import {
   MicOff,
   Lock,
   Volume2,
-  VolumeX,
   Headphones,
-  Bell,
-  BellOff,
   Plus,
   Trash2,
   Users,
@@ -17,7 +14,7 @@ import {
 } from 'lucide-react';
 import {IntercomChannelDoc, IntercomListenerDoc} from '../types/evacuation';
 import {isChannelSpeakerActive} from '../lib/intercomService';
-import {AudioRouteInfo, MAX_VOLUME_BOOST} from '../lib/intercomAudio';
+import {MAX_VOLUME_BOOST} from '../lib/intercomAudio';
 import {WsConnectionState} from '../lib/wsIntercom';
 
 export type IntercomTalkMode = 'ptt' | 'lock';
@@ -112,20 +109,14 @@ interface IntercomViewProps {
   micLevel: number;
   txElapsedMs: number;
   talkMode: IntercomTalkMode;
-  speakerEnabled: boolean;
-  rogerBeepEnabled: boolean;
   headsetPttEnabled: boolean;
   volume: number;
   playingSpeakersByChannel: Record<string, string>;
   intercomError: string | null;
   wsConnectionState?: WsConnectionState;
   wsLatencyMs?: number | null;
-  audioRoute?: AudioRouteInfo;
   onSelectChannel: (channelId: string) => void;
   onChangeTalkMode: (mode: IntercomTalkMode) => void;
-  onToggleSpeaker: () => void;
-  onToggleRogerBeep: () => void;
-  onToggleHeadsetPtt: () => void;
   onChangeVolume: (vol: number) => void;
   onStartTransmit: () => Promise<void>;
   onStopTransmitAndSend: () => Promise<void>;
@@ -152,20 +143,14 @@ export const IntercomView: React.FC<IntercomViewProps> = ({
   micLevel,
   txElapsedMs,
   talkMode,
-  speakerEnabled,
-  rogerBeepEnabled,
   headsetPttEnabled,
   volume,
   playingSpeakersByChannel,
   intercomError,
   wsConnectionState = 'offline',
   wsLatencyMs = null,
-  audioRoute,
   onSelectChannel,
   onChangeTalkMode,
-  onToggleSpeaker,
-  onToggleRogerBeep,
-  onToggleHeadsetPtt,
   onChangeVolume,
   onStartTransmit,
   onStopTransmitAndSend,
@@ -489,65 +474,6 @@ export const IntercomView: React.FC<IntercomViewProps> = ({
                 <div className="font-display font-extrabold text-lg text-slate-900 truncate">
                   {activeChannel ? activeChannel.code : 'CH 01'}
                 </div>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-1.5">
-                {audioRoute && (
-                  <span
-                    className={`inline-flex items-center gap-1 px-2.5 py-1.5 min-h-[36px] rounded-lg border text-[11px] font-bold ${
-                      audioRoute.mode === 'headset'
-                        ? 'bg-sky-50 border-sky-300 text-sky-800'
-                        : 'bg-slate-50 border-slate-200 text-slate-700'
-                    }`}
-                    title={`Jalur audio aktif: ${audioRoute.label}`}
-                  >
-                    {audioRoute.mode === 'headset' ? (
-                      <Headphones className="w-3.5 h-3.5 shrink-0" />
-                    ) : (
-                      <Volume2 className="w-3.5 h-3.5 shrink-0" />
-                    )}
-                    <span>{audioRoute.mode === 'headset' ? 'Audio Headset' : 'Audio Speaker'}</span>
-                  </span>
-                )}
-
-                <button
-                  type="button"
-                  onClick={onToggleSpeaker}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[36px] rounded-lg border text-xs font-bold cursor-pointer ${
-                    speakerEnabled
-                      ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
-                      : 'bg-slate-100 border-slate-300 text-slate-600'
-                  }`}
-                >
-                  {speakerEnabled ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
-                  {speakerEnabled ? 'Speaker ON' : 'Mute'}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={onToggleHeadsetPtt}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[36px] rounded-lg border text-xs font-bold cursor-pointer ${
-                    headsetPttEnabled
-                      ? 'bg-blue-50 border-blue-300 text-blue-800'
-                      : 'bg-slate-100 border-slate-300 text-slate-600'
-                  }`}
-                >
-                  <Headphones className="w-3.5 h-3.5" />
-                  {headsetPttEnabled ? 'Tombol Headset ON' : 'Tombol Headset OFF'}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={onToggleRogerBeep}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[36px] rounded-lg border text-xs font-bold cursor-pointer ${
-                    rogerBeepEnabled
-                      ? 'bg-slate-900 border-slate-900 text-white'
-                      : 'bg-slate-100 border-slate-300 text-slate-600'
-                  }`}
-                >
-                  {rogerBeepEnabled ? <Bell className="w-3.5 h-3.5" /> : <BellOff className="w-3.5 h-3.5" />}
-                  Beep
-                </button>
               </div>
             </div>
 
