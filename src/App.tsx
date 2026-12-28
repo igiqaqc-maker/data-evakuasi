@@ -48,6 +48,7 @@ import {
 import {
   createSheetWriteRequest,
   decodeRequestRowsToMatrix,
+  formatFirestoreErrorMessage,
   resubmitUserAccessRequest,
   subscribeAllUserAccessRequests,
   subscribeMyAccessRequest,
@@ -222,6 +223,7 @@ function EvacuationAppContent() {
   const [allAccessRequests, setAllAccessRequests] = useState<UserAccessRequestDoc[]>([]);
   const [sheetWriteRequests, setSheetWriteRequests] = useState<SheetWriteRequestDoc[]>([]);
   const [busyApprovalId, setBusyApprovalId] = useState<string | null>(null);
+  const [approvalLoadError, setApprovalLoadError] = useState<string | null>(null);
   const [browserNotifPermission, setBrowserNotifPermission] = useState<
     NotificationPermission | 'unsupported'
   >(() => getBrowserNotifPermission());
@@ -422,15 +424,22 @@ function EvacuationAppContent() {
     setAccessLoading(true);
     const unsub = subscribeMyAccessRequest(
       user,
-      (docData) => {
+      (docData, meta) => {
+        // Avoid premature auto-submit from an empty offline cache before server responds
+        if (docData === null && meta?.fromCache && isOnline) {
+          return;
+        }
         setMyAccessRequest(docData);
         setAccessLoading(false);
+        if (docData) {
+          setAuthError(null);
+        }
 
         if (docData?.status === 'APPROVED') {
           setUidCachedApproved(user.uid, true);
         } else if (docData?.status === 'REJECTED') {
           setUidCachedApproved(user.uid, false);
-        } else if (docData === null && autoSubmittedUidRef.current !== user.uid) {
+        } else if (docData === null && isOnline && autoSubmittedUidRef.current !== user.uid) {
           // First-time sign-in: automatically submit approval request to owner igiqaqc@gmail.com
           autoSubmittedUidRef.current = user.uid;
           void submitUserAccessRequest({
@@ -439,13 +448,15 @@ function EvacuationAppContent() {
           })
             .then(() => {
               pendingLoginNoteRef.current = '';
+              setAuthError(null);
             })
             .catch((err) => {
               autoSubmittedUidRef.current = null;
               setAuthError(
-                err instanceof Error
-                  ? err.message
-                  : 'Gagal mengirim permintaan persetujuan akses.',
+                formatFirestoreErrorMessage(
+                  err,
+                  'Gagal mengirim permintaan persetujuan akses.',
+                ),
               );
             });
         }
@@ -453,7 +464,7 @@ function EvacuationAppContent() {
       (err) => {
         setAccessLoading(false);
         setAuthError(
-          `Gagal memverifikasi status persetujuan akses. ${err.message}`,
+          formatFirestoreErrorMessage(err, 'Gagal memverifikasi status persetujuan akses.'),
         );
       },
     );
@@ -463,11 +474,15 @@ function EvacuationAppContent() {
 
   // 5. Owner Real-Time Subscriptions (User Access Requests + CSV/XLS/XLSX Upload Requests)
   useEffect(() => {
-    if (!user || !isOwner) return;
+    if (!user || !isOwner) {
+      setApprovalLoadError(null);
+      return;
+    }
 
     const unsubAccess = subscribeAllUserAccessRequests(
       (list) => {
         setAllAccessRequests(list);
+        setApprovalLoadError(null);
         const currentPending = list.filter((r) => r.status === 'PENDING');
         if (ownerNotifsBootstrappedRef.current) {
           for (const req of currentPending) {
@@ -481,8 +496,10 @@ function EvacuationAppContent() {
         prevPendingAccessIdsRef.current = new Set(currentPending.map((r) => r.id));
         ownerNotifsBootstrappedRef.current = true;
       },
-      () => {
-        // Error already logged by handleFirestoreError
+      (err) => {
+        setApprovalLoadError(
+          formatFirestoreErrorMessage(err, 'Gagal memuat daftar persetujuan akses pengguna.'),
+        );
       },
     );
 
@@ -503,8 +520,10 @@ function EvacuationAppContent() {
         }
         prevPendingUploadIdsRef.current = new Set(currentPending.map((r) => r.id));
       },
-      () => {
-        // Error already logged by handleFirestoreError
+      (err) => {
+        setApprovalLoadError(
+          formatFirestoreErrorMessage(err, 'Gagal memuat daftar persetujuan unggahan file.'),
+        );
       },
     );
 
@@ -1298,6 +1317,12 @@ function EvacuationAppContent() {
         loginHintEmail: emailHint || undefined,
         requestSheetsScope: shouldRequestSheets,
       });
+      const signedIsOwner = Boolean(
+        res.user.email && res.user.email.toLowerCase() === OWNER_EMAIL && res.user.emailVerified,
+      );
+      if (!signedIsOwner) {
+        setAccessLoading(true);
+      }
       setUser(res.user);
       setHasSheetsWriteAuth(Boolean(res.accessToken));
       setAuthReady(true);
@@ -1327,6 +1352,7 @@ function EvacuationAppContent() {
         password: params.password,
         displayName: params.requestNote || params.email.split('@')[0],
       });
+      setAccessLoading(true);
       setUser(res.user);
       setHasSheetsWriteAuth(false);
       setAuthReady(true);
@@ -1347,6 +1373,7 @@ function EvacuationAppContent() {
         email: params.email,
         password: params.password,
       });
+      setAccessLoading(true);
       setUser(res.user);
       setHasSheetsWriteAuth(false);
       setAuthReady(true);
@@ -1359,6 +1386,24 @@ function EvacuationAppContent() {
     }
   };
 
+  const handleRetrySubmitAccess = async () => {
+    if (!user) return;
+    setAuthError(null);
+    autoSubmittedUidRef.current = user.uid;
+    try {
+      await submitUserAccessRequest({
+        user,
+        requestNote: pendingLoginNoteRef.current,
+      });
+      pendingLoginNoteRef.current = '';
+    } catch (err) {
+      autoSubmittedUidRef.current = null;
+      setAuthError(
+        formatFirestoreErrorMessage(err, 'Gagal mengirim permintaan persetujuan akses.'),
+      );
+    }
+  };
+
   const handleResubmitAccess = async (requestNote: string) => {
     if (!user) return;
     setAuthError(null);
@@ -1366,7 +1411,7 @@ function EvacuationAppContent() {
       await resubmitUserAccessRequest({user, requestNote});
     } catch (err) {
       setAuthError(
-        err instanceof Error ? err.message : 'Gagal mengajukan ulang permintaan akses.',
+        formatFirestoreErrorMessage(err, 'Gagal mengajukan ulang permintaan akses.'),
       );
     }
   };
@@ -1375,6 +1420,8 @@ function EvacuationAppContent() {
     handleCancelIntercomTransmit();
     stopCurrentAudioPlayback();
     await logoutUser();
+    autoSubmittedUidRef.current = null;
+    setAuthError(null);
     setUser(null);
     setHasSheetsWriteAuth(false);
     setMyAccessRequest(null);
@@ -1424,7 +1471,7 @@ function EvacuationAppContent() {
     setBusyApprovalId(req.id);
     try {
       await updateUserAccessStatus({
-        targetUid: req.uid,
+        targetUid: req.id || req.uid,
         status: 'APPROVED',
         ownerEmail: user.email,
         reviewNote: note,
@@ -1433,7 +1480,7 @@ function EvacuationAppContent() {
     } catch (err) {
       showToast(
         'error',
-        err instanceof Error ? err.message : 'Gagal menyetujui akses pengguna.',
+        formatFirestoreErrorMessage(err, 'Gagal menyetujui akses pengguna.'),
       );
     } finally {
       setBusyApprovalId(null);
@@ -1445,7 +1492,7 @@ function EvacuationAppContent() {
     setBusyApprovalId(req.id);
     try {
       await updateUserAccessStatus({
-        targetUid: req.uid,
+        targetUid: req.id || req.uid,
         status: 'REJECTED',
         ownerEmail: user.email,
         reviewNote: note || 'Permintaan akses tidak disetujui.',
@@ -1454,7 +1501,7 @@ function EvacuationAppContent() {
     } catch (err) {
       showToast(
         'error',
-        err instanceof Error ? err.message : 'Gagal menolak akses pengguna.',
+        formatFirestoreErrorMessage(err, 'Gagal menolak akses pengguna.'),
       );
     } finally {
       setBusyApprovalId(null);
@@ -1758,6 +1805,7 @@ function EvacuationAppContent() {
         onSignUpNonGmail={handleSignUpNonGmail}
         onSignInNonGmail={handleSignInNonGmail}
         onResubmit={handleResubmitAccess}
+        onRetryRequest={handleRetrySubmitAccess}
         onLogout={handleLogout}
       />
     );
@@ -1919,6 +1967,7 @@ function EvacuationAppContent() {
               sheetRequests={sheetWriteRequests}
               browserNotifPermission={browserNotifPermission}
               busyActionId={busyApprovalId}
+              approvalLoadError={approvalLoadError}
               onRequestBrowserNotification={handleRequestBrowserNotification}
               onApproveUserAccess={handleApproveUserAccess}
               onRejectUserAccess={handleRejectUserAccess}

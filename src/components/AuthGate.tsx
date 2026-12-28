@@ -13,7 +13,7 @@ import {
   UserPlus,
   WifiOff,
 } from 'lucide-react';
-import {UserAccessRequestDoc} from '../types/evacuation';
+import {OWNER_EMAIL, UserAccessRequestDoc} from '../types/evacuation';
 
 interface AuthGateProps {
   user: User | null;
@@ -32,6 +32,7 @@ interface AuthGateProps {
   }) => Promise<void>;
   onSignInNonGmail: (params: {email: string; password: string}) => Promise<void>;
   onResubmit: (requestNote: string) => Promise<void>;
+  onRetryRequest?: () => Promise<void>;
   onLogout: () => Promise<void>;
 }
 
@@ -62,6 +63,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
   onSignUpNonGmail,
   onSignInNonGmail,
   onResubmit,
+  onRetryRequest,
   onLogout,
 }) => {
   const [emailInput, setEmailInput] = useState('');
@@ -72,6 +74,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
   const [localError, setLocalError] = useState<string | null>(null);
   const [resubmitNote, setResubmitNote] = useState('');
   const [resubmitBusy, setResubmitBusy] = useState(false);
+  const [retryBusy, setRetryBusy] = useState(false);
 
   const handleNonGmailSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -79,6 +82,12 @@ export const AuthGate: React.FC<AuthGateProps> = ({
     const trimmedEmail = emailInput.trim();
     if (!trimmedEmail || !trimmedEmail.includes('@')) {
       setLocalError('Masukkan alamat email terlebih dahulu.');
+      return;
+    }
+    if (trimmedEmail.toLowerCase() === OWNER_EMAIL) {
+      setLocalError(
+        'Akun pemilik wajib masuk melalui tombol "Masuk dengan Email Google" di bawah agar hak Owner aktif.',
+      );
       return;
     }
     if (nonGmailMode === 'signup' && passwordInput.length < 6) {
@@ -380,6 +389,12 @@ export const AuthGate: React.FC<AuthGateProps> = ({
               </div>
             )}
 
+            {authError && (
+              <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-800 leading-relaxed">
+                {authError}
+              </div>
+            )}
+
             <form onSubmit={handleResubmitClick} className="space-y-3">
               <div className="space-y-1">
                 <label
@@ -473,8 +488,22 @@ export const AuthGate: React.FC<AuthGateProps> = ({
           </div>
 
           {authError && (
-            <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-800">
-              {authError}
+            <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-800 leading-relaxed space-y-2.5">
+              <div>{authError}</div>
+              {!accessRequest && onRetryRequest && (
+                <button
+                  type="button"
+                  disabled={retryBusy || !isOnline}
+                  onClick={() => {
+                    setRetryBusy(true);
+                    void onRetryRequest().finally(() => setRetryBusy(false));
+                  }}
+                  className="inline-flex items-center justify-center gap-1.5 px-3 py-2 min-h-[36px] bg-red-700 hover:bg-red-800 text-white text-xs font-bold rounded-lg cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${retryBusy ? 'animate-spin' : ''}`} />
+                  {retryBusy ? 'Mengirim Ulang...' : 'Kirim Ulang Permintaan Akses'}
+                </button>
+              )}
             </div>
           )}
 

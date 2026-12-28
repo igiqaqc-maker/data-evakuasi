@@ -2,8 +2,9 @@ import {User} from 'firebase/auth';
 import {
   collection,
   doc,
+  getDoc,
+  limit,
   onSnapshot,
-  orderBy,
   query,
   serverTimestamp,
   setDoc,
@@ -23,6 +24,35 @@ import {db, handleFirestoreError, OperationType} from './firebase';
 
 const ACCESS_COLLECTION = 'user_access_requests';
 const SHEET_REQUESTS_COLLECTION = 'sheet_write_requests';
+
+/**
+ * Extracts a concise Indonesian message from structured handleFirestoreError JSON strings.
+ */
+export function formatFirestoreErrorMessage(err: unknown, fallback: string): string {
+  const raw = err instanceof Error ? err.message : String(err ?? '');
+  let inner = raw;
+  if (raw.startsWith('{') && raw.includes('"error"')) {
+    try {
+      const parsed = JSON.parse(raw) as {error?: string};
+      if (typeof parsed.error === 'string' && parsed.error.trim()) {
+        inner = parsed.error.trim();
+      }
+    } catch {
+      // Keep raw string
+    }
+  }
+  const lower = inner.toLowerCase();
+  if (lower.includes('quota exceeded')) {
+    return 'Kuota harian gratis Firestore terlampaui. Kuota akan reset otomatis besok (tengah malam waktu Pasifik).';
+  }
+  if (lower.includes('permission') || lower.includes('insufficient')) {
+    return `${fallback} (Izin akses ditolak — pastikan akun login sudah benar dan koneksi stabil).`;
+  }
+  if (lower.includes('unavailable') || lower.includes('offline') || lower.includes('network')) {
+    return `${fallback} (Koneksi internet terganggu, silakan coba lagi).`;
+  }
+  return inner || fallback;
+}
 
 function timestampToMs(val: unknown): number {
   if (val instanceof Timestamp) return val.toMillis();
@@ -71,7 +101,7 @@ function mapSheetRequestDoc(id: string, data: Record<string, unknown>): SheetWri
  */
 export function subscribeMyAccessRequest(
   user: User,
-  onData: (docData: UserAccessRequestDoc | null) => void,
+  onData: (docData: UserAccessRequestDoc | null, meta?: {fromCache: boolean}) => void,
   onError?: (err: Error) => void,
 ): () => void {
   const docPath = `${ACCESS_COLLECTION}/${user.uid}`;
@@ -80,11 +110,12 @@ export function subscribeMyAccessRequest(
   return onSnapshot(
     ref,
     (snap) => {
+      const fromCache = snap.metadata.fromCache;
       if (!snap.exists()) {
-        onData(null);
+        onData(null, {fromCache});
         return;
       }
-      onData(mapUserAccessDoc(snap.id, snap.data() as Record<string, unknown>));
+      onData(mapUserAccessDoc(snap.id, snap.data() as Record<string, unknown>), {fromCache});
     },
     (error) => {
       try {
@@ -98,18 +129,20 @@ export function subscribeMyAccessRequest(
 
 /**
  * Subscribe to ALL user access requests (Owner igiqaqc@gmail.com only).
+ * Uses limit(200) + client-side sorting so it never depends on custom Firestore indexes
+ * and never silently drops documents missing an updatedAt field.
  */
 export function subscribeAllUserAccessRequests(
   onData: (items: UserAccessRequestDoc[]) => void,
   onError?: (err: Error) => void,
 ): () => void {
-  const q = query(collection(db, ACCESS_COLLECTION), orderBy('updatedAt', 'desc'));
+  const q = query(collection(db, ACCESS_COLLECTION), limit(200));
   return onSnapshot(
     q,
     (snap) => {
-      const list = snap.docs.map((d) =>
-        mapUserAccessDoc(d.id, d.data() as Record<string, unknown>),
-      );
+      const list = snap.docs
+        .map((d) => mapUserAccessDoc(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => b.updatedAtMs - a.updatedAtMs);
       onData(list);
     },
     (error) => {
@@ -124,24 +157,40 @@ export function subscribeAllUserAccessRequests(
 
 /**
  * Creates a PENDING first-time access request for the signed-in non-owner user.
+ * Checks document existence first so an offline cache miss can never accidentally
+ * overwrite an existing PENDING/APPROVED/REJECTED document and trigger PERMISSION_DENIED.
  */
 export async function submitUserAccessRequest(params: {
   user: User;
   requestNote?: string;
 }): Promise<void> {
   const {user, requestNote} = params;
-  if (!user.email) {
-    throw new Error('Akun Google harus memiliki alamat email terverifikasi.');
+  const normalizedEmail = user.email?.trim().toLowerCase();
+  if (!normalizedEmail) {
+    throw new Error('Akun harus memiliki alamat email yang valid.');
   }
   const docPath = `${ACCESS_COLLECTION}/${user.uid}`;
   const ref = doc(db, ACCESS_COLLECTION, user.uid);
 
-  const safeName = (user.displayName || user.email.split('@')[0] || 'Pengguna').slice(0, 120);
+  try {
+    const existingSnap = await getDoc(ref);
+    if (existingSnap.exists()) {
+      return;
+    }
+  } catch {
+    // Proceed to create attempt; Firestore rules still guard against unauthorized writes
+  }
+
+  const safeName = (
+    user.displayName?.trim() ||
+    normalizedEmail.split('@')[0] ||
+    'Pengguna'
+  ).slice(0, 120);
   const safeNote = requestNote?.trim().slice(0, 300);
 
   const payload: Record<string, unknown> = {
     uid: user.uid,
-    email: user.email,
+    email: normalizedEmail,
     displayName: safeName,
     status: 'PENDING',
     createdAt: serverTimestamp(),
@@ -168,7 +217,11 @@ export async function resubmitUserAccessRequest(params: {
   const {user, requestNote} = params;
   const docPath = `${ACCESS_COLLECTION}/${user.uid}`;
   const ref = doc(db, ACCESS_COLLECTION, user.uid);
-  const safeName = (user.displayName || user.email?.split('@')[0] || 'Pengguna').slice(0, 120);
+  const safeName = (
+    user.displayName?.trim() ||
+    user.email?.trim().split('@')[0] ||
+    'Pengguna'
+  ).slice(0, 120);
 
   try {
     await updateDoc(ref, {
@@ -198,7 +251,7 @@ export async function updateUserAccessStatus(params: {
   try {
     await updateDoc(ref, {
       status,
-      reviewedBy: ownerEmail.slice(0, 255),
+      reviewedBy: ownerEmail.trim().toLowerCase().slice(0, 255),
       reviewNote: (reviewNote?.trim() || '').slice(0, 500),
       updatedAt: serverTimestamp(),
     });
@@ -254,9 +307,9 @@ export async function createSheetWriteRequest(params: {
     rowCount: sanitizedRows.length,
     columnCount,
     spreadsheetId: spreadsheetId.trim().slice(0, 128),
-    uploaderEmail: user.email.slice(0, 255),
+    uploaderEmail: user.email.trim().toLowerCase().slice(0, 255),
     uploaderUid: user.uid.slice(0, 128),
-    uploaderName: (user.displayName || user.email.split('@')[0] || 'Pengguna').slice(0, 120),
+    uploaderName: (user.displayName?.trim() || user.email.split('@')[0] || 'Pengguna').slice(0, 120),
     status: 'PENDING' as ApprovalStatus,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
@@ -278,8 +331,8 @@ export function subscribeSheetWriteRequests(
 ): () => void {
   const colRef = collection(db, SHEET_REQUESTS_COLLECTION);
   const q = isOwner
-    ? query(colRef, orderBy('createdAt', 'desc'))
-    : query(colRef, where('uploaderUid', '==', user.uid));
+    ? query(colRef, limit(100))
+    : query(colRef, where('uploaderUid', '==', user.uid), limit(50));
 
   return onSnapshot(
     q,
@@ -312,7 +365,7 @@ export async function updateSheetWriteRequestStatus(params: {
   try {
     await updateDoc(ref, {
       status,
-      reviewedBy: approverEmail.slice(0, 255),
+      reviewedBy: approverEmail.trim().toLowerCase().slice(0, 255),
       reviewNote: (reviewNote?.trim() || '').slice(0, 500),
       updatedAt: serverTimestamp(),
     });

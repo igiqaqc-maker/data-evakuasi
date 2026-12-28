@@ -91,6 +91,7 @@ interface ApprovalViewProps {
   sheetRequests: SheetWriteRequestDoc[];
   browserNotifPermission: NotificationPermission | 'unsupported';
   busyActionId: string | null;
+  approvalLoadError?: string | null;
   onRequestBrowserNotification: () => void;
   onApproveUserAccess: (req: UserAccessRequestDoc, note: string) => Promise<void>;
   onRejectUserAccess: (req: UserAccessRequestDoc, note: string) => Promise<void>;
@@ -116,6 +117,7 @@ export const ApprovalView: React.FC<ApprovalViewProps> = ({
   sheetRequests,
   browserNotifPermission,
   busyActionId,
+  approvalLoadError,
   onRequestBrowserNotification,
   onApproveUserAccess,
   onRejectUserAccess,
@@ -179,6 +181,15 @@ export const ApprovalView: React.FC<ApprovalViewProps> = ({
           </button>
         )}
       </div>
+
+      {approvalLoadError && (
+        <div
+          role="alert"
+          className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-800 leading-relaxed"
+        >
+          {approvalLoadError}
+        </div>
+      )}
 
       {/* Summary Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">

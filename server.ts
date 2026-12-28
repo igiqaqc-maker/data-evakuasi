@@ -204,7 +204,7 @@ async function verifyFirebaseIdToken(
       }
       approvedMemberCache.set(payload.sub, {
         approved,
-        expiresAt: Date.now() + (approved ? 300_000 : 15_000),
+        expiresAt: Date.now() + (approved ? 300_000 : 3_000),
       });
     }
     if (!approved) {
